@@ -1,6 +1,6 @@
 # bludzip
 
-**bludzip will rewrite zip files as TorrentZip files, so that the same content gives the same bytes on every computer.** It is written in [Blood](https://github.com/anomalyco/blood).
+**bludzip will rewrite zip files as TorrentZip files, so that people who zip the same files on different computers can seed the same torrent.** It is written in [Blood](https://github.com/anomalyco/blood).
 
 [![CI](https://github.com/julian-perge/bludzip/actions/workflows/ci.yml/badge.svg)](https://github.com/julian-perge/bludzip/actions/workflows/ci.yml)
 
@@ -9,7 +9,7 @@
 
 ## Build it
 
-You need Clang 16 or newer, on macOS with Apple silicon or on Linux x86-64.
+You need Clang 16 or newer, on macOS with Apple silicon or on Linux x86-64. You also need the Blood version that this project pins. When it is missing, `./blood` stops and prints the two commands that install it into `~/.local/share`. They do not change a Blood that is already installed in `~/.blood`.
 
 ```sh
 git clone https://github.com/julian-perge/bludzip
@@ -18,20 +18,19 @@ cd bludzip
 ./bludzip                  # prints "bludzip 0.0.1"
 ```
 
-`./blood` runs the Blood version that this project pins. When that version is missing, `./blood` prints the two commands that install it into `~/.local/share`. A Blood in `~/.blood` stays as it is.
-
 ## What a TorrentZip file is
 
-Two people who zip the same files usually get two different zip files. The dates, the file order and the compression settings differ. BitTorrent compares bytes, so those two people cannot seed the same torrent.
+Two people who zip the same files usually get two different zip files. The dates, the file order and the compression settings differ. BitTorrent checks a hash of the bytes, so those two people cannot seed the same torrent.
 
 TorrentZip removes the differences by fixing each of these values:
 
 | Part of the zip | TorrentZip value |
 |---|---|
 | File order | Sorted by lowercase name |
+| Directory entries | Kept only for empty directories |
 | Date of every file | 1996-12-24 23:32 |
 | Compression | Deflate, with the exact output of zlib at level 9 |
-| Archive comment | `TORRENTZIPPED-` and the CRC32 of the central directory |
+| Archive comment | `TORRENTZIPPED-` and the CRC32 of the central directory, as eight uppercase hex digits |
 
 The [TorrentZip specification](https://www.romvault.com/trrntzip_explained.pdf) by GordonJ describes the full format.
 
@@ -43,7 +42,7 @@ bludzip is done when it writes the same bytes as trrntzip.
 - [ ] Deflate encoder that gives the same bytes as zlib at level 9. The encoder in Blood's standard library compresses well, but its output differs from zlib's.
 - [ ] Zip reader and writer that stream, for disc images larger than 4 GB
 - [ ] Command line with the flags of trrntzip
-- [ ] Reading `.7z` files directly, which is optional
+- [ ] Maybe later: read `.7z` files directly
 
 ## Work on it
 
