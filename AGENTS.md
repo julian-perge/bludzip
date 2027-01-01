@@ -34,4 +34,6 @@ After a change to `sevenzip*.blood`, `lzma*.blood`, `zip*.blood` or `deflate*.bl
 BLUDZIP_TRRNTZIP=/path/to/trrntzip BLUDZIP_7ZZ=/path/to/7zz ./blood test sevenzip_reference_tests.blood
 ```
 
+Blood stops a test case after 30 seconds. On a busy computer, these two tests can take longer and then fail with "case timed out". Put `BLOOD_TEST_TIMEOUT_MS=400000` in front of the command then.
+
 The archives in `fixtures/7z/` come from 7zz 26.07, and `files.tzip` is what trrntzip makes of a zip of the same files.
