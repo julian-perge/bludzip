@@ -121,7 +121,8 @@ jobs:
           cd "$RUNNER_TEMP/pipe"
           for name in 2 3 4; do cp ../signals/before "$name.zip"; done
           set +e
-          "$program" -j2 . | head -n 1
+          # The runner ignores SIGPIPE, and a shell cannot undo that for its children.
+          perl -e '$SIG{PIPE} = "DEFAULT"; exec @ARGV' "$program" -j2 . | head -n 1
           status=${PIPESTATUS[0]}
           set -e
           test "$status" -eq $((128 + $(kill -l PIPE)))
