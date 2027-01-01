@@ -45,7 +45,7 @@ test "both programs must convert an input, and nothing in it is lost" {
 }
 
 priv fn writes(text: str) -> Program {
-    Program { name: "writes $text", path: "sh", arguments: ["-c", "printf $text > \"$$0\""], source: "", flags: "" }
+    Program { name: "writes $text", path: "/bin/sh", arguments: ["-c", "printf $text > \"$$0\""], source: "", flags: "" }
 }
 
 priv fn outcome_of(programs: [Program]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {

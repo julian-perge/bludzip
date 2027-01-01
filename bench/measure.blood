@@ -96,7 +96,10 @@ pub fn common_output(
         let p = programs[n]
         let file = "$work/$n/in.zip"
         stage(input, file)?
-        let _ = output_of(work, command(p, "$n/in.zip"))?
+        let argv = command(p, "$n/in.zip")
+        // macOS 15 looks for a relative program in the folder of this process, not in `work`.
+        argv[0] = std.path.join(work, p.path)
+        let _ = output_of(work, argv)?
         let got = sha256_of(file)?
         if common is .Some(want) && got != want.sha256 {
             fail Stop { why: "the outputs differ, so no time counts: ${programs[0].name} wrote ${want.sha256}, and ${p.name} wrote $got" }
