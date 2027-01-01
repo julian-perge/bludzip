@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+//
+// Ported to Blood from trees.c of zlib 1.3.2, and changed on the way:
+// Copyright (C) 1995-2026 Jean-loup Gailly
+// The zlib licence is in deflate.blood.
+
+/// Collects the symbols of one deflate block, builds its Huffman codes and writes it. Each choice
+/// between codes of equal cost is the one that zlib makes, because those choices decide the bytes.
+namespace bludzip.deflate
+
+priv const LITERAL_CODES: u64 = 286
+priv const DISTANCE_CODES: u64 = 30
+priv const LENGTH_CODES: u64 = 19
+priv const END_OF_BLOCK: u64 = 256
+
+/// zlib ends a block one symbol before its buffer of 16,384 symbols is full.
+priv const BLOCK_SYMBOLS: u64 = 16_383
+
+/// How many extra bits follow each length symbol, from symbol 257 on.
+priv const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+priv const DISTANCE_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+
+/// Symbols of the code that describes the other two codes: repeat the last length, or repeat zero.
+priv const REPEAT_LENGTH: u8 = 16
+priv const REPEAT_ZERO: u8 = 17
+priv const REPEAT_ZERO_LONG: u8 = 18
+
+/// The order in which a block header lists the lengths of that code.
+priv const HEADER_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// One Huffman code word, its bits reversed as deflate sends them. An unused symbol has length 0.
+@derive(Copy)
+priv struct Code { bits: u16 = 0, length: u8 = 0 }
+
+priv const FIXED_LITERALS: [Code; 288] = fixed_literals()
+priv const FIXED_DISTANCES: [Code; 30] = fixed_distances()
+priv const LENGTH_SYMBOLS: [u8; 256] = length_symbols()
+
+priv fn fixed_literals() -> [Code; 288] {
+    let codes = [Code {}; 288]
+    for symbol in 0..288u64 {
+        codes[symbol].length = if symbol < 144 { 8 } else if symbol < 256 { 9 } else if symbol < 280 { 7 } else { 8 }
+    }
+    assign_bits(mut codes)
+    codes
+}
+
+priv fn fixed_distances() -> [Code; 30] {
+    let codes = [Code { length: 5 }; 30]
+    assign_bits(mut codes)
+    codes
+}
+
+/// Maps a match length minus 3 to its symbol minus 257. The longest match has a symbol of its own.
+priv fn length_symbols() -> [u8; 256] {
+    let symbols = [28u8; 256]
+    let at: u64 = 0
+    for symbol in 0..28u64 {
+        for _ in 0..(1u64 << LENGTH_EXTRA[symbol].to_u64()) {
+            symbols[at] = symbol.to_u8()
+            at += 1
+        }
+    }
+    symbols[255] = 28
+    symbols
+}
+
+/// Numbers the codes of each length in symbol order, as RFC 1951 section 3.2.2 says.
+priv fn assign_bits(mut codes: [Code]) {
+    let per_length = [0u32; 16]
+    for code in codes { per_length[code.length.to_u64()] += 1 }
+    per_length[0] = 0
+    let next = [0u32; 16]
+    for length in 1..16u64 { next[length] = (next[length - 1] + per_length[length - 1]) << 1 }
+    for code in mut codes {
+        let length = code.length.to_u64()
+        if length > 0 {
+            code.bits = next[length].to_u16().reverse_bits() >> (16 - length.to_u16())
+            next[length] += 1
+        }
+    }
+}
+
+/// Moves the node at `from` down the heap until both nodes below it weigh at least as much.
+@overflow(wrap)
+priv fn sift_down(mut heap: [u16], size: u64, weights: [u32], from: u64) {
+    let node = heap[from]
+    let weight = weights[node.to_u64()]
+    let at = from
+    let child = from * 2
+    while child <= size {
+        if child < size && weights[heap[child + 1].to_u64()] <= weights[heap[child].to_u64()] { child += 1 }
+        if weight <= weights[heap[child].to_u64()] { break }
+        heap[at] = heap[child]
+        at = child
+        child *= 2
+    }
+    heap[at] = node
+}
+
+/// Builds the Huffman code for `counts` with no code longer than `longest`. Returns how many
+/// symbols the block header must describe: all up to the last one that has a code.
+///
+/// A weight is the count of a node with its depth in the low 8 bits, so one comparison orders two
+/// nodes by count and then by depth. 286 literals make at most 572 nodes.
+priv fn build_codes(counts: [u32], longest: u64, mut codes: [Code]) -> u64 {
+    let symbols = counts.len()
+    let weights = [0u32; 572]
+    let heap = [0u16; 572]
+    let size: u64 = 0
+    let used: u64 = 0
+    for symbol in 0..symbols {
+        codes[symbol] = Code {}
+        if counts[symbol] > 0 {
+            weights[symbol] = counts[symbol] << 8
+            size += 1
+            heap[size] = symbol.to_u16()
+            used = symbol + 1
+        }
+    }
+    // A decoder needs two codes, so a symbol that does not occur gets one.
+    while size < 2 {
+        let symbol: u64 = if used < 3 { used } else { 0 }
+        used = std.num.max(used, symbol + 1)
+        weights[symbol] = 1 << 8
+        size += 1
+        heap[size] = symbol.to_u16()
+    }
+    for from in 1..=size / 2 { sift_down(mut heap, size, weights, size / 2 + 1 - from) }
+
+    // Join the two lightest nodes until one is left. `order` lists all nodes, the lightest first.
+    let parents = [0u16; 572]
+    let order = [0u16; 572]
+    let ordered: u64 = 0
+    let node = symbols
+    while size >= 2 {
+        let lightest = heap[1].to_u64()
+        heap[1] = heap[size]
+        size -= 1
+        sift_down(mut heap, size, weights, 1)
+        let second = heap[1].to_u64()
+        order[ordered] = lightest.to_u16()
+        order[ordered + 1] = second.to_u16()
+        ordered += 2
+        parents[lightest] = node.to_u16()
+        parents[second] = node.to_u16()
+        let depth = std.num.max(weights[lightest] & 255, weights[second] & 255) + 1
+        weights[node] = ((weights[lightest] >> 8) + (weights[second] >> 8)) << 8 | depth
+        heap[1] = node.to_u16()
+        sift_down(mut heap, size, weights, 1)
+        node += 1
+    }
+
+    // Each node is one bit longer than its parent. The root is the last node, with length 0.
+    let depths = [0u8; 572]
+    let per_length = [0u64; 16]
+    let too_long: u64 = 0
+    for back in 1..=ordered {
+        let child = order[ordered - back].to_u64()
+        let length = depths[parents[child].to_u64()].to_u64() + 1
+        if length > longest {
+            length = longest
+            too_long += 1
+        }
+        depths[child] = length.to_u8()
+        if child < symbols { per_length[length] += 1 }
+    }
+    if too_long > 0 { shorten(order[0..ordered], symbols, longest, too_long, mut per_length, mut depths) }
+    for symbol in 0..used { codes[symbol].length = depths[symbol] }
+    assign_bits(mut codes)
+    used
+}
+
+/// Makes room for the codes that were cut to `longest` bits by making shorter codes longer, then
+/// hands out the lengths again, the longest to the lightest symbols.
+@cold
+priv fn shorten(order: [u16], symbols: u64, longest: u64, too_long: u64, mut per_length: [u64], mut depths: [u8]) {
+    let moves = (too_long + 1) / 2
+    for _ in 0..moves {
+        let length = longest - 1
+        while per_length[length] == 0 { length -= 1 }
+        per_length[length] -= 1
+        per_length[length + 1] += 2
+        per_length[longest] -= 1
+    }
+    let length = longest
+    for node in order {
+        if node.to_u64() < symbols {
+            while per_length[length] == 0 { length -= 1 }
+            depths[node.to_u64()] = length.to_u8()
+            per_length[length] -= 1
+        }
+    }
+}
+
+/// One step of the description of a code: a length, or a repeat with its count in extra bits.
+@derive(Copy)
+priv struct Step { symbol: u8, extra: u8 = 0 }
+
+priv fn step_extra_bits(symbol: u64) -> u64 {
+    match symbol { 16 => 2, 17 => 3, 18 => 7, _ => 0 }
+}
+
+/// Appends the steps that describe the lengths of `codes`, with each run as long as allowed.
+priv fn describe(codes: [Code], mut steps: Vec<Step>) {
+    let at: u64 = 0
+    while at < codes.len() {
+        let length = codes[at].length
+        let end = at + 1
+        while end < codes.len() && codes[end].length == length { end += 1 }
+        let left = end - at
+        at = end
+        if length > 0 {
+            steps.push(Step { symbol: length })
+            left -= 1
+        }
+        while left > 0 {
+            let run = std.num.min(left, if length > 0 { 6 } else { 138 })
+            left -= run
+            if run < 3 {
+                for _ in 0..run { steps.push(Step { symbol: length }) }
+            } else if length > 0 {
+                steps.push(Step { symbol: REPEAT_LENGTH, extra: (run - 3).to_u8() })
+            } else if run <= 10 {
+                steps.push(Step { symbol: REPEAT_ZERO, extra: (run - 3).to_u8() })
+            } else {
+                steps.push(Step { symbol: REPEAT_ZERO_LONG, extra: (run - 11).to_u8() })
+            }
+        }
+    }
+}
+
+/// The symbols of the block that is being collected, and the bits that do not fill a byte yet.
+pub struct Block {
+    /// A literal is its byte. A match is its distance above 8 bits of its length minus 3.
+    priv symbols: Vec<u32>
+    priv literal_counts: Vec<u32>
+    priv distance_counts: Vec<u32>
+    priv bits: u64 = 0
+    priv bit_count: u64 = 0
+}
+
+pub fn Block.new() -> Block {
+    let block = Block {
+        symbols: Vec.with_capacity(BLOCK_SYMBOLS),
+        literal_counts: Vec.filled(LITERAL_CODES, 0),
+        distance_counts: Vec.filled(DISTANCE_CODES, 0),
+    }
+    block.literal_counts[END_OF_BLOCK] = 1
+    block
+}
+
+@inline
+pub fn Block.is_full(b: Block) -> bool { b.symbols.len() == BLOCK_SYMBOLS }
+
+@inline
+pub fn Block.add_literal(mut b: Block, byte: u8) {
+    b.symbols.push(byte.to_u32())
+    b.literal_counts[byte.to_u64()] += 1
+}
+
+@inline
+pub fn Block.add_match(mut b: Block, distance: u64, length: u64) {
+    b.symbols.push((distance << 8 | (length - 3)).to_u32())
+    b.literal_counts[257 + LENGTH_SYMBOLS[length - 3].to_u64()] += 1
+    b.distance_counts[distance_symbol(distance)] += 1
+}
+
+@inline
+@overflow(wrap)
+priv fn distance_symbol(distance: u64) -> u64 {
+    let back = distance - 1
+    if back < 4 { return back }
+    let top = 63 - back.leading_zeros()
+    top * 2 + ((back >> (top - 1)) & 1)
+}
+
+@inline
+@overflow(wrap)
+priv fn put_bits(mut b: Block, value: u64, count: u64, mut out: Vec<u8>) {
+    b.bits |= value << b.bit_count
+    b.bit_count += count
+    while b.bit_count >= 8 {
+        out.push(b.bits.to_u8())
+        b.bits >>= 8
+        b.bit_count -= 8
+    }
+}
+
+/// How many bits the symbols of the block take with these codes.
+priv fn body_bits(b: Block, literals: [Code], distances: [Code]) -> u64 {
+    let total: u64 = 0
+    for symbol in 0..LITERAL_CODES {
+        let extra = if symbol > END_OF_BLOCK { LENGTH_EXTRA[symbol - 257] } else { 0 }
+        total += b.literal_counts[symbol].to_u64() * (literals[symbol].length + extra).to_u64()
+    }
+    for symbol in 0..DISTANCE_CODES {
+        total += b.distance_counts[symbol].to_u64() * (distances[symbol].length + DISTANCE_EXTRA[symbol]).to_u64()
+    }
+    total
+}
+
+/// Writes the block in its shortest form, then starts an empty one. `stored` is the input that the
+/// block covers, or `.None` when it has left the window, which rules out a stored block.
+pub fn Block.write(mut b: Block, stored: Option<[u8]>, last: bool, mut out: Vec<u8>) {
+    let literals = [Code {}; 286]
+    let distances = [Code {}; 30]
+    let literals_used = build_codes(b.literal_counts, 15, mut literals)
+    let distances_used = build_codes(b.distance_counts, 15, mut distances)
+
+    let steps: Vec<Step> = Vec.with_capacity(LITERAL_CODES + DISTANCE_CODES)
+    describe(literals[0..literals_used], mut steps)
+    describe(distances[0..distances_used], mut steps)
+    let step_counts = [0u32; 19]
+    for step in steps { step_counts[step.symbol.to_u64()] += 1 }
+    let step_codes = [Code {}; 19]
+    let _ = build_codes(step_counts, 7, mut step_codes)
+    let listed = LENGTH_CODES
+    while listed > 4 && step_codes[HEADER_ORDER[listed - 1].to_u64()].length == 0 { listed -= 1 }
+
+    let header_bits = 14 + 3 * listed
+    for symbol in 0..LENGTH_CODES {
+        header_bits += step_counts[symbol].to_u64() * (step_codes[symbol].length.to_u64() + step_extra_bits(symbol))
+    }
+    let dynamic_bytes = (header_bits + body_bits(b, literals, distances) + 3 + 7) / 8
+    let fixed_bytes = (body_bits(b, FIXED_LITERALS, FIXED_DISTANCES) + 3 + 7) / 8
+    let final_bit: u64 = if last { 1 } else { 0 }
+
+    if stored is .Some(input) && input.len() + 4 <= std.num.min(dynamic_bytes, fixed_bytes) {
+        put_bits(mut b, final_bit, 3, mut out)
+        fill_byte(mut b, mut out)
+        out.push_u16_le(input.len().to_u16())
+        out.push_u16_le(65_535 - input.len().to_u16())
+        out.push_bytes(input)
+    } else if fixed_bytes <= dynamic_bytes {
+        put_bits(mut b, 1 << 1 | final_bit, 3, mut out)
+        write_symbols(mut b, FIXED_LITERALS, FIXED_DISTANCES, fixed_bytes, mut out)
+    } else {
+        put_bits(mut b, 2 << 1 | final_bit, 3, mut out)
+        put_bits(mut b, literals_used - 257, 5, mut out)
+        put_bits(mut b, distances_used - 1, 5, mut out)
+        put_bits(mut b, listed - 4, 4, mut out)
+        for at in 0..listed { put_bits(mut b, step_codes[HEADER_ORDER[at].to_u64()].length.to_u64(), 3, mut out) }
+        for step in steps {
+            let code = step_codes[step.symbol.to_u64()]
+            put_bits(mut b, code.bits.to_u64(), code.length.to_u64(), mut out)
+            put_bits(mut b, step.extra.to_u64(), step_extra_bits(step.symbol.to_u64()), mut out)
+        }
+        write_symbols(mut b, literals, distances, dynamic_bytes, mut out)
+    }
+    if last { fill_byte(mut b, mut out) }
+
+    b.symbols.clear()
+    for count in mut b.literal_counts { count = 0 }
+    for count in mut b.distance_counts { count = 0 }
+    b.literal_counts[END_OF_BLOCK] = 1
+}
+
+/// Pads the output with zero bits up to the next whole byte.
+priv fn fill_byte(mut b: Block, mut out: Vec<u8>) {
+    if b.bit_count > 0 { put_bits(mut b, 0, 8 - b.bit_count, mut out) }
+}
+
+/// Writes every symbol of the block and the end mark. They take at most `room` bytes.
+@overflow(wrap)
+priv fn write_symbols(mut b: Block, literals: [Code], distances: [Code], room: u64, mut out: Vec<u8>) {
+    let at = out.len()
+    // Each store writes 8 bytes, of which the last ones can be past the end.
+    out.resize_u8(at + room + 8, 0)
+    let bits = b.bits
+    let count = b.bit_count
+    for symbol in b.symbols {
+        if symbol < 256 {
+            let code = literals[symbol.to_u64()]
+            bits |= code.bits.to_u64() << count
+            count += code.length.to_u64()
+        } else {
+            let length = (symbol & 255).to_u64()
+            let length_symbol = LENGTH_SYMBOLS[length].to_u64()
+            let length_code = literals[257 + length_symbol]
+            bits |= length_code.bits.to_u64() << count
+            count += length_code.length.to_u64()
+            let length_extra = LENGTH_EXTRA[length_symbol].to_u64()
+            bits |= (length & ((1 << length_extra) - 1)) << count
+            count += length_extra
+
+            let distance = (symbol >> 8).to_u64()
+            let distance_at = distance_symbol(distance)
+            let distance_code = distances[distance_at]
+            bits |= distance_code.bits.to_u64() << count
+            count += distance_code.length.to_u64()
+            let distance_extra = DISTANCE_EXTRA[distance_at].to_u64()
+            bits |= ((distance - 1) & ((1 << distance_extra) - 1)) << count
+            count += distance_extra
+        }
+        out.put_u64_le(at, bits)
+        at += count / 8
+        bits >>= count & 56
+        count &= 7
+    }
+    out.truncate(at)
+    b.bits = bits
+    b.bit_count = count
+    let end = literals[END_OF_BLOCK]
+    put_bits(mut b, end.bits.to_u64(), end.length.to_u64(), mut out)
+}
