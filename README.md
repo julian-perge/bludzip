@@ -1,33 +1,65 @@
 # bludzip
 
-bludzip will be a TorrentZip tool written in [Blood](https://github.com/anomalyco/blood).
+**bludzip will rewrite zip files as TorrentZip files, so that the same content gives the same bytes on every computer.** It is written in [Blood](https://github.com/anomalyco/blood).
 
-**This is an early setup. It does not convert or check zip files yet.** The program prints its name and version, and nothing else.
+[![CI](https://github.com/julian-perge/bludzip/actions/workflows/ci.yml/badge.svg)](https://github.com/julian-perge/bludzip/actions/workflows/ci.yml)
 
-## What TorrentZip is
+> [!WARNING]
+> bludzip does not read or write zip files yet. The program prints its name and version, and nothing else. To convert files today, use [trrntzip](https://github.com/0-wiz-0/trrntzip).
 
-TorrentZip is a strict way to write a zip file. It prescribes the file order, the dates and the compression settings, so the same content always gives the same bytes. People who build the same zip on different computers can then share it in one torrent.
+## Build it
 
-The goal of bludzip is to write the same bytes as [trrntzip](https://github.com/0-wiz-0/trrntzip), the C tool that it is modelled on.
-
-## Build
-
-You need macOS on Apple silicon or Linux on x86-64, and Clang 16 or newer.
+You need Clang 16 or newer, on macOS with Apple silicon or on Linux x86-64.
 
 ```sh
 git clone https://github.com/julian-perge/bludzip
 cd bludzip
 ./blood build -o bludzip
-./bludzip
+./bludzip                  # prints "bludzip 0.0.1"
 ```
 
-`./blood` runs the Blood version that this project pins. When that version is missing, it prints the commands that install it into `~/.local/share`. It does not touch a Blood that you already have in `~/.blood`.
+`./blood` runs the Blood version that this project pins. When that version is missing, `./blood` prints the two commands that install it into `~/.local/share`. A Blood in `~/.blood` stays as it is.
 
-Run the tests with `./blood test`.
+## What a TorrentZip file is
+
+Two people who zip the same files usually get two different zip files. The dates, the file order and the compression settings differ. BitTorrent compares bytes, so those two people cannot seed the same torrent.
+
+TorrentZip removes the differences by fixing each of these values:
+
+| Part of the zip | TorrentZip value |
+|---|---|
+| File order | Sorted by lowercase name |
+| Date of every file | 1996-12-24 23:32 |
+| Compression | Deflate, with the exact output of zlib at level 9 |
+| Archive comment | `TORRENTZIPPED-` and the CRC32 of the central directory |
+
+The [TorrentZip specification](https://www.romvault.com/trrntzip_explained.pdf) by GordonJ describes the full format.
+
+## Roadmap
+
+bludzip is done when it writes the same bytes as trrntzip.
+
+- [x] Project setup, with CI on macOS and Linux
+- [ ] Deflate encoder that gives the same bytes as zlib at level 9. The encoder in Blood's standard library compresses well, but its output differs from zlib's.
+- [ ] Zip reader and writer that stream, for disc images larger than 4 GB
+- [ ] Command line with the flags of trrntzip
+- [ ] Reading `.7z` files directly, which is optional
+
+## Work on it
+
+Run these checks before each commit:
+
+```sh
+shellcheck blood
+./blood check
+./blood lint
+./blood test
+```
+
+[AGENTS.md](AGENTS.md) has the rules for coding agents, and explains how to change the pinned Blood version.
 
 ## Credits
 
-- [0-wiz-0/trrntzip](https://github.com/0-wiz-0/trrntzip) is the maintained C version of TorrentZip, and the model for this tool.
-- The original TorrentZip team wrote [trrntzip](https://sourceforge.net/projects/trrntzip/): r3nh03k, shindakun, StatMat, Ultrasubmarine and goosecreature.
-- trrntzip uses minizip to read and write zip files.
-- [zlib](https://zlib.net/) defines the compressed bytes that every TorrentZip file must have.
+- [0-wiz-0/trrntzip](https://github.com/0-wiz-0/trrntzip) is the maintained C version of TorrentZip and the model for bludzip.
+- The TorrentZip Team wrote [the original trrntzip](https://sourceforge.net/projects/trrntzip/) and its later versions. Its source names StatMat, shindakun, Ultrasubmarine, r3nh03k, goosecreature, gordonj, 0-wiz-0 and A.Miller.
+- [zlib](https://zlib.net/), by Jean-loup Gailly and Mark Adler, defines the compressed bytes of every TorrentZip file. Its minizip code reads and writes the zip files in trrntzip.
