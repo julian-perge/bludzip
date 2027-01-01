@@ -106,7 +106,7 @@ test "reports the temporary file of a killed run once, and keeps it" {
             for paths in [["dir/a.zip"].to_vec(), ["dir/a.zip", "dir/b.zip", "dir"].to_vec()] {
                 let got = run_with(paths)?
                 assert got.ending.status == 0
-                assert got.err == "bludzip: dir/bludzip-77-123.tmp: a temporary file of a run that is still going or was killed. Delete it if no bludzip is running.\n"
+                assert got.err == "bludzip: dir/bludzip-77-123.tmp: a temporary file of a run that is still going or was killed. If no bludzip is running and no other program changed the zip files here, delete it. Otherwise compare it with them first: it can be the only copy of a newer file.\n"
             }
             assert std.sys.Fs.read_text("dir/bludzip-77-123.tmp")? == "half"
         }

@@ -266,7 +266,7 @@ priv fn Batch.report_leftovers(
     if !b.checked_folders.insert(folder.clone()) { return }
     for entry in entries {
         if entry.kind is .File && bludzip.zip.is_temporary(entry.name) {
-            journal.complain("${std.path.join(folder, entry.name)}: a temporary file of a run that is still going or was killed. Delete it if no bludzip is running.")
+            journal.complain("${std.path.join(folder, entry.name)}: a temporary file of a run that is still going or was killed. If no bludzip is running and no other program changed the zip files here, delete it. Otherwise compare it with them first: it can be the only copy of a newer file.")
         }
     }
 }

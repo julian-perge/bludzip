@@ -36,12 +36,14 @@ On an x86-64 computer, this program needs a CPU with AVX2. Put `BLOOD_CPU=generi
 
 One bad file does not stop the others. At the end, bludzip counts the files that it converted, that were TorrentZip files already, that it refused because of what they are, and that failed because of a read or write error.
 
-bludzip writes each new file next to the old one, and replaces the old one when the new one is complete. Keep enough free space for the files that it converts at the same time. The new file keeps the permissions of the old one. It belongs to the user who runs bludzip, but when root runs it, the new file keeps the owner and the group. When you press Ctrl-C, the program gets SIGTERM or SIGHUP, or nobody reads its output any more, as after `| head`, it removes its temporary files and leaves the old files as they were. After SIGKILL or a power failure, a file such as `bludzip-123-456.tmp` can stay. The next run reports it, and you can delete it.
+bludzip writes each new file next to the old one, and replaces the old one when the new one is complete. Keep enough free space for the files that it converts at the same time. The new file keeps the permissions of the old one. It belongs to the user who runs bludzip, but when root runs it, the new file keeps the owner and the group. When you press Ctrl-C, the program gets SIGTERM or SIGHUP, or nobody reads its output any more, as after `| head`, it removes its temporary files and leaves the old files as they were. After SIGKILL or a power failure, a file such as `bludzip-123-456.tmp` can stay, and the next run reports it. You can delete it when no other program changed the zip files in that folder. Otherwise compare it with them first, because it can be the only copy of a newer file.
 
 Do not change a file while bludzip converts it. When another program does, bludzip notices, counts the file as failed and leaves the version of the other program in place. To notice it, bludzip compares the size, the times and the file number of the old file right before and right after the two files trade places. Where a file system gives no steady file numbers, the size and the times decide alone. A tiny window remains in two cases, and a change in it is lost:
 
 - The file system cannot exchange two files in one step, as on many network and merged drives. The window is between the last check and the rename.
 - A program opened the file before, and writes to it after the last check.
+
+A third case loses nothing but needs your care. When another program replaces the file just before the two files trade places, and SIGKILL or a power failure stops bludzip right after that, the version of the other program is in the `bludzip-*.tmp` file.
 
 Links stay as they are:
 
