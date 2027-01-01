@@ -30,14 +30,14 @@ test "the corpus still has the bytes that the manifest names" {
 }
 
 test "both programs must convert an input, and nothing in it is lost" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, bludzip.Owners.InMemory } {
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close_quiet(move dir)
         for w in [workload(.Disc, 1), workload(.Text, 12)] {
             let path = dir.join("in.zip")?
             write_input(path, w)?
             let before = sha256_of(path)?
-            let outcome = bludzip.zip.convert(path, .{}, { _ => })?
+            let outcome = bludzip.zip.convert(path, .{}, { _ => }, || false)?
             assert outcome == .Rewritten { entries: w.files, bytes: sum(sizes(w)) }
             assert sha256_of(path)? != before
         }
