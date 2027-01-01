@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+//
+// Ported from pkg/xz/xz/lzma2.blood of Blood 0.0.29, and changed on the way. The notice of Blood:
+//
+// MIT License
+//
+// Copyright (c) 2026 Anomaly
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+/// The symbols of LZMA: literals, matches and repeated matches, in a range coder with adaptive
+/// probabilities.
+namespace bludzip.lzma
+
+/// The most bytes that one symbol reads. The 22 modelled bits of the longest one take at most
+/// log2(2048 / 31) bits each and its 26 direct bits take one each, which is 20 bytes. The symbol
+/// before can leave one more to read.
+priv const SYMBOL_INPUT: u64 = 21
+
+priv const MIN_MATCH: u64 = 2
+
+/// An end marker is a match at this distance.
+priv const END_DISTANCE: u64 = 0x1_0000_0000
+
+priv const EVEN: u16 = 1_024
+
+/// The probabilities of one tree of 8 bits, for a literal and for one that differs from the byte at
+/// the last distance. The second and third tree are for a byte that has a 0 or a 1 there.
+priv const LITERAL_TREES: u64 = 0x300
+
+@derive(Copy)
+pub struct Properties { pub lc: u64, pub lp: u64, pub pb: u64 }
+
+priv struct Lengths {
+    beyond_low: u16
+    beyond_middle: u16
+    low: [u16; 128]
+    middle: [u16; 128]
+    high: [u16; 256]
+}
+
+priv fn even_lengths() -> Lengths {
+    Lengths { beyond_low: EVEN, beyond_middle: EVEN, low: [EVEN; 128], middle: [EVEN; 128], high: [EVEN; 256] }
+}
+
+/// Every probability but those of the literals. The sizes are powers of two, so that a masked index
+/// needs no bounds check.
+priv struct Model {
+    is_match: [u16; 256]
+    is_repeat: [u16; 16]
+    is_repeat_older: [u16; 16]
+    is_repeat_oldest_two: [u16; 16]
+    is_repeat_oldest: [u16; 16]
+    is_repeat_long: [u16; 256]
+    lengths: Lengths
+    repeat_lengths: Lengths
+    slots: [u16; 256]
+    near_distances: [u16; 128]
+    aligned: [u16; 16]
+}
+
+priv fn even_model() -> Model {
+    Model {
+        is_match: [EVEN; 256],
+        is_repeat: [EVEN; 16],
+        is_repeat_older: [EVEN; 16],
+        is_repeat_oldest_two: [EVEN; 16],
+        is_repeat_oldest: [EVEN; 16],
+        is_repeat_long: [EVEN; 256],
+        lengths: even_lengths(),
+        repeat_lengths: even_lengths(),
+        slots: [EVEN; 256],
+        near_distances: [EVEN; 128],
+        aligned: [EVEN; 16],
+    }
+}
+
+/// The range coder. `at` is the next byte of the packed input.
+@derive(Copy)
+priv struct Range { width: u32, code: u32, at: u64 }
+
+@inline(always)
+@overflow(wrap)
+priv fn normalize(mut r: Range, packed: [u8]) {
+    if r.width < 0x100_0000 {
+        r.width = r.width << 8
+        r.code = (r.code << 8) | packed[r.at].to_u32()
+        r.at += 1
+    }
+}
+
+/// Reads one bit that decides where the decoder goes next.
+@inline(always)
+@overflow(wrap)
+priv fn is_set(mut r: Range, packed: [u8], mut probability: u16) -> bool {
+    normalize(mut r, packed)
+    let p = probability.to_u32()
+    let bound = (r.width >> 11) * p
+    if r.code < bound {
+        r.width = bound
+        probability = (p + ((2_048 - p) >> 5)).to_u16()
+        false
+    } else {
+        r.width -= bound
+        r.code -= bound
+        probability = (p - (p >> 5)).to_u16()
+        true
+    }
+}
+
+/// Reads one bit of a value without a branch on it, because such a bit is hard to predict.
+@inline(always)
+@overflow(wrap)
+priv fn value_bit(mut r: Range, packed: [u8], mut probability: u16) -> u64 {
+    normalize(mut r, packed)
+    let p = probability.to_u32()
+    let bound = (r.width >> 11) * p
+    let rest = r.width - bound
+    let is_one = r.code >= bound
+    r.width = if is_one { rest } else { bound }
+    r.code = if is_one { r.code - bound } else { r.code }
+    // The same steps as in `is_set`. Written out as two values, LLVM makes a branch of them again.
+    let offset: u32 = if is_one { 0 } else { 2_017 }
+    probability = (p - ((p - offset).to_i32() >> 5).to_u32()).to_u16()
+    if is_one { 1 } else { 0 }
+}
+
+/// Reads `bits` bits, the highest first. The result has a 1 above them.
+@inline(always)
+@overflow(wrap)
+priv fn tree(mut r: Range, packed: [u8], mut probabilities: [u16], from: u64, bits: u64) -> u64 {
+    let node: u64 = 1
+    for _ in 0..bits { node = node << 1 | value_bit(mut r, packed, mut probabilities[from + node]) }
+    node
+}
+
+/// Reads `bits` bits, the lowest first.
+@inline(always)
+@overflow(wrap)
+priv fn reverse_tree(mut r: Range, packed: [u8], mut probabilities: [u16], from: u64, bits: u64) -> u64 {
+    let node: u64 = 1
+    let value: u64 = 0
+    for n in 0..bits {
+        let bit = value_bit(mut r, packed, mut probabilities[(from + node) & (probabilities.len() - 1)])
+        node = node << 1 | bit
+        value |= bit << n
+    }
+    value
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_length(mut r: Range, packed: [u8], mut l: Lengths, position_state: u64) -> u64 {
+    let from = (position_state & 15) << 3
+    if !is_set(mut r, packed, mut l.beyond_low) { return MIN_MATCH + tree(mut r, packed, mut l.low, from, 3) - 8 }
+    if !is_set(mut r, packed, mut l.beyond_middle) { return MIN_MATCH + tree(mut r, packed, mut l.middle, from, 3) }
+    MIN_MATCH + 16 + tree(mut r, packed, mut l.high, 0, 8) - 256
+}
+
+/// A distance of 1 is the byte before.
+@inline(always)
+@overflow(wrap)
+priv fn read_distance(mut r: Range, packed: [u8], mut m: Model, length: u64) -> u64 {
+    let slot = tree(mut r, packed, mut m.slots, std.num.min(length - MIN_MATCH, 3) << 6, 6) - 64
+    if slot < 4 { return slot + 1 }
+    let bits = (slot >> 1) - 1
+    let base = (2 | slot & 1) << bits
+    if slot < 14 { return base + reverse_tree(mut r, packed, mut m.near_distances, base - slot, bits) + 1 }
+    let high: u32 = 0
+    for _ in 4..bits {
+        normalize(mut r, packed)
+        r.width = r.width >> 1
+        let is_one = r.code >= r.width
+        r.code = if is_one { r.code - r.width } else { r.code }
+        high = high << 1 | if is_one { 1u32 } else { 0u32 }
+    }
+    base + (high.to_u64() << 4) + reverse_tree(mut r, packed, mut m.aligned, 0, 4) + 1
+}
+
+/// What the symbols of one LZMA stream, or of the chunks of LZMA2 between two state resets, share.
+pub struct Coder {
+    priv range: Range
+    priv state: u64
+    priv distances: [u64; 4]
+    priv properties: Properties
+    priv model: Model
+    priv literals: Vec<u16>
+}
+
+pub fn Coder.new(properties: Properties) -> Coder {
+    Coder {
+        range: Range { width: 0, code: 0, at: 0 },
+        state: 0,
+        distances: [1; 4],
+        properties,
+        model: even_model(),
+        literals: Vec.filled(LITERAL_TREES << (properties.lc + properties.lp), EVEN),
+    }
+}
+
+/// The range coder starts with a 0 and 4 bytes of its code.
+pub fn Coder.start_range(mut c: Coder, packed: [u8], at: u64) -> u64 fails { Error } {
+    let code = std.bytes.load_u32_be(packed, at + 1)
+    if packed[at] != 0 || code == std.u32.MAX { fail .Corrupt }
+    c.range = Range { width: std.u32.MAX, code, at: at + 5 }
+    c.range.at
+}
+
+/// Whether the packed bytes may end here. `at` returns where they do.
+pub fn Coder.is_at_end(mut c: Coder, packed: [u8], mut at: u64) -> bool {
+    let r = Range { at, ..c.range }
+    normalize(mut r, packed)
+    c.range = r
+    at = r.at
+    r.code == 0
+}
+
+/// Reads one symbol as a match and returns whether it is the end marker. `at` moves past it.
+pub fn Coder.reads_end_marker(mut c: Coder, packed: [u8], mut at: u64, position: u64) -> bool {
+    let r = Range { at, ..c.range }
+    let position_state = position & ((1 << c.properties.pb) - 1)
+    let is_match = is_set(mut r, packed, mut c.model.is_match[c.state << 4 | position_state])
+    let is_new = is_match && !is_set(mut r, packed, mut c.model.is_repeat[c.state])
+    let is_marker = false
+    if is_new {
+        let length = read_length(mut r, packed, mut c.model.lengths, position_state)
+        is_marker = read_distance(mut r, packed, mut c.model, length) == END_DISTANCE
+    }
+    c.range = r
+    at = r.at
+    is_marker
+}
+
+/// Decodes symbols into the window until it is filled to `goal` or the input is read past `last`.
+/// The last symbol can go past `goal`. Returns the place in the input, which ends at `end`.
+@overflow(wrap)
+pub fn Coder.decode(mut c: Coder, packed: [u8], from: u64, last: u64, end: u64, mut w: Window, goal: u64) -> u64 fails { Error } {
+    let r = Range { at: from, ..c.range }
+    let state = c.state
+    let (distance, distance_1, distance_2, distance_3) = (c.distances[0], c.distances[1], c.distances[2], c.distances[3])
+    let Properties { lc, lp, pb } = c.properties
+    let position_mask: u64 = (1 << pb) - 1
+    let literal_mask: u64 = (1 << lp) - 1
+    let previous = w.previous_byte().to_u64()
+    let (size, dictionary) = (w.size, w.dictionary)
+    let at = w.at
+    let origin = at - w.position
+    let bytes = w.bytes.view_of_mut()
+
+    while at < goal && r.at <= last {
+        let position = at - origin
+        let position_state = position & position_mask
+        if !is_set(mut r, packed, mut c.model.is_match[(state & 15) << 4 | position_state & 15]) {
+            let context = (position & literal_mask) << lc | previous >> (8 - lc)
+            let trees = c.literals.items.slice_mut(context * LITERAL_TREES, (context + 1) * LITERAL_TREES)
+            let symbol: u64 = 1
+            if state < 7 {
+                symbol = tree(mut r, packed, mut trees, 0, 8)
+                state = state.saturating_sub(3)
+            } else {
+                let expected = bytes[source(at, distance, size)].to_u64()
+                // 0x100 while every bit was as expected, then 0.
+                let same: u64 = 0x100
+                for _ in 0..8 {
+                    expected = expected << 1
+                    let expected_bit = expected & same
+                    let bit = value_bit(mut r, packed, mut trees[same + expected_bit + symbol])
+                    symbol = symbol << 1 | bit
+                    same &= ~(expected_bit ^ bit << 8)
+                }
+                state = if state < 10 { state - 3 } else { state - 6 }
+            }
+            previous = symbol & 0xff
+            bytes[at] = previous.to_u8()
+            at += 1
+            continue
+        }
+
+        let length: u64 = 1
+        if !is_set(mut r, packed, mut c.model.is_repeat[state & 15]) {
+            length = read_length(mut r, packed, mut c.model.lengths, position_state)
+            distance_3 = distance_2
+            distance_2 = distance_1
+            distance_1 = distance
+            distance = read_distance(mut r, packed, mut c.model, length)
+            state = if state < 7 { 7 } else { 10 }
+        } else {
+            let is_long = true
+            if !is_set(mut r, packed, mut c.model.is_repeat_older[state & 15]) {
+                is_long = is_set(mut r, packed, mut c.model.is_repeat_long[(state & 15) << 4 | position_state & 15])
+            } else {
+                let older = distance_1
+                if is_set(mut r, packed, mut c.model.is_repeat_oldest_two[state & 15]) {
+                    older = distance_2
+                    if is_set(mut r, packed, mut c.model.is_repeat_oldest[state & 15]) {
+                        older = distance_3
+                        distance_3 = distance_2
+                    }
+                    distance_2 = distance_1
+                }
+                distance_1 = distance
+                distance = older
+            }
+            if is_long {
+                length = read_length(mut r, packed, mut c.model.repeat_lengths, position_state)
+                state = if state < 7 { 8 } else { 11 }
+            } else {
+                state = if state < 7 { 9 } else { 11 }
+            }
+        }
+        if distance > std.num.min(position, dictionary) { fail fault(r.at, end) }
+        copy_match(mut bytes, at, source(at, distance, size), distance, length, size)
+        at += length
+        previous = bytes[at - 1].to_u64()
+    }
+
+    c.range = r
+    c.state = state
+    c.distances = [distance, distance_1, distance_2, distance_3]
+    w.position = at - origin
+    w.at = at
+    r.at
+}

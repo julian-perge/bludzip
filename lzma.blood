@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+//
+// The chunk headers of LZMA2 are ported from pkg/xz/xz/lzma2.blood of Blood 0.0.29, and changed on
+// the way. The notice of Blood:
+//
+// MIT License
+//
+// Copyright (c) 2026 Anomaly
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+/// A decoder for the raw LZMA and LZMA2 streams of a 7z archive. The input comes in pieces of any
+/// size, and memory holds the dictionary and not the output.
+namespace bludzip.lzma
+
+pub const MAX_DICTIONARY: u64 = 1_073_741_824
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Corrupt
+    /// The input ended too early.
+    Truncated
+    /// The input goes on after the end of the stream.
+    TrailingData
+    DictionaryTooLarge { size: u64 }
+}
+
+/// The header of an LZMA2 chunk has at most 11 bytes with the start of the range coder, so this is
+/// enough for every step that does not copy bytes.
+priv const LOOKAHEAD: u64 = SYMBOL_INPUT
+
+/// The lowest control bytes of an LZMA2 chunk with new properties, and with a new dictionary too.
+priv const NEW_PROPERTIES: u8 = 0xc0
+priv const NEW_DICTIONARY: u8 = 0xe0
+
+@derive(Copy)
+priv enum Format {
+    Lzma
+    /// A chunk of symbols must have at least this control byte, because it needs what the lower ones
+    /// leave as it was.
+    Lzma2 { lowest_control: u8 }
+}
+
+@derive(Copy)
+priv enum Stage {
+    /// Before an LZMA stream or an LZMA2 chunk.
+    Header
+    /// Bytes that are not compressed.
+    Stored { left: u64 }
+    /// `packed` is what the chunk has left. For LZMA only the caller knows it.
+    Symbols { left: u64, packed: u64 }
+    Finished
+}
+
+pub struct Decoder {
+    priv format: Format
+    priv stage: Stage = .Header
+    /// What the output still needs after the current chunk.
+    priv left: u64
+    priv coder: Coder
+    priv window: Window
+    /// The end of the last input, when it was too short for a symbol.
+    priv held: Vec<u8> = []
+}
+
+/// Where `advance` stopped. It wants more input unless it is full.
+@derive(Copy)
+priv struct Stop { at: u64, is_full: bool }
+
+/// A decoder for one LZMA stream of `size` bytes, with or without an end marker.
+pub fn Decoder.lzma(lc: u8, lp: u8, pb: u8, dictionary: u64, size: u64) -> Decoder fails { Error } {
+    if lc > 8 || lp > 4 || pb > 4 { fail .Corrupt }
+    new_decoder(.Lzma, Properties { lc: lc.to_u64(), lp: lp.to_u64(), pb: pb.to_u64() }, dictionary, size)?
+}
+
+/// A decoder for one LZMA2 stream of `size` bytes.
+pub fn Decoder.lzma2(dictionary: u64, size: u64) -> Decoder fails { Error } {
+    new_decoder(.Lzma2(NEW_DICTIONARY), Properties { lc: 0, lp: 0, pb: 0 }, dictionary, size)?
+}
+
+priv fn new_decoder(format: Format, properties: Properties, dictionary: u64, size: u64) -> Decoder fails { Error } {
+    if dictionary > MAX_DICTIONARY { fail .DictionaryTooLarge(dictionary) }
+    Decoder { format, left: size, coder: Coder.new(properties), window: Window.new(dictionary, size) }
+}
+
+/// The output has its full size and the stream ended as it must.
+pub fn Decoder.is_finished(d: Decoder) -> bool { d.stage is .Finished }
+
+/// Appends at most `limit` bytes to `out` and returns how many bytes of `input` it used. That is the
+/// whole input, unless more output is ready than `limit` allows. Pass the rest again then.
+///
+/// `ended` says that nothing follows `input`. A stream can only finish, and a truncated one can only
+/// fail, in a call with `ended`. After a failure the output and the decoder are of no use.
+pub fn Decoder.decode(mut d: Decoder, input: [u8], ended: bool, limit: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    let full = std.u64.saturating_add(out.len(), limit)
+    let used: u64 = 0
+    if !d.held.is_empty() {
+        let bytes = std.mem.take(mut d.held)
+        let before = bytes.len()
+        bytes.push_bytes(input[..std.num.min(input.len(), LOOKAHEAD)])
+        let stop = advance(mut d, bytes, 0, bytes.len(), full, mut out)?
+        if stop.at >= before {
+            used = stop.at - before
+        } else if stop.is_full {
+            d.held.push_bytes(bytes[stop.at..before])
+        } else {
+            used = input.len()
+            d.held.push_bytes(bytes[stop.at..])
+        }
+        if stop.is_full { return used }
+    }
+    if d.held.is_empty() {
+        let stop = advance(mut d, input, used, input.len(), full, mut out)?
+        if stop.is_full { return stop.at }
+        d.held.push_bytes(input[stop.at..])
+    }
+    if ended && !d.is_finished() {
+        // With zeros after its end, the last bytes need no checks of their own.
+        let bytes = std.mem.take(mut d.held)
+        let end = bytes.len()
+        bytes.resize_u8(end + LOOKAHEAD, 0)
+        let stop = advance(mut d, bytes, 0, end, full, mut out)?
+        if stop.at > end { fail .Truncated }
+        d.held.push_bytes(bytes[stop.at..end])
+    }
+    input.len()
+}
+
+/// Decodes until `out` has `full` bytes, or until fewer than `LOOKAHEAD` bytes of `packed` are left.
+/// The bytes of `packed` from `end` are no input.
+priv fn advance(mut d: Decoder, packed: [u8], from: u64, end: u64, full: u64, mut out: Vec<u8>) -> Stop fails { Error } {
+    let at = from
+    while d.window.deliver(full, mut out) {
+        let room = full - out.len()
+        let has_lookahead = packed.len() - at >= LOOKAHEAD
+        match d.stage {
+            .Finished => {
+                if at > end { fail .Truncated }
+                if at < end { fail .TrailingData }
+                return Stop { at, is_full: false }
+            }
+            .Stored(0) => d.stage = .Header
+            .Stored(left) => {
+                if room == 0 { break }
+                let count = std.num.min(std.num.min(left, room), packed.len() - at)
+                if count == 0 { return Stop { at, is_full: false } }
+                count = std.num.min(count, d.window.make_room() - d.window.at)
+                d.window.append(packed[at..at + count])
+                at += count
+                d.stage = .Stored(left - count)
+            }
+            .Header => {
+                if !has_lookahead { return Stop { at, is_full: false } }
+                at = read_header(mut d, packed, at, end)?
+            }
+            .Symbols { left: 0, packed: packed_left } => {
+                if !has_lookahead { return Stop { at, is_full: false } }
+                at = end_symbols(mut d, packed, at, end, packed_left)?
+            }
+            .Symbols { left, packed: packed_left } => {
+                if room == 0 { break }
+                if !has_lookahead { return Stop { at, is_full: false } }
+                let window_end = d.window.make_room()
+                let start = d.window.at
+                let goal = start + std.num.min(std.num.min(left, room), window_end - start)
+                let last = std.num.min(packed.len() - LOOKAHEAD, std.u64.saturating_add(at, packed_left))
+                let next = d.coder.decode(packed, at, last, end, mut d.window, goal)?
+                let count = d.window.at - start
+                if count > left || next - at > packed_left { fail fault(next, end) }
+                d.stage = .Symbols { left: left - count, packed: packed_left - (next - at) }
+                at = next
+            }
+        }
+    }
+    Stop { at, is_full: true }
+}
+
+/// What is wrong after a step that read up to `at`. Past `end` it read zeros that are no input.
+priv fn fault(at: u64, end: u64) -> Error { if at > end { .Truncated } else { .Corrupt } }
+
+priv fn read_header(mut d: Decoder, packed: [u8], at: u64, end: u64) -> u64 fails { Error } {
+    let .Lzma2(lowest_control) = d.format else {
+        if at + 5 > end { fail .Truncated }
+        d.stage = .Symbols { left: d.left, packed: std.u64.MAX }
+        d.left = 0
+        return d.coder.start_range(packed, at)?
+    }
+    let control = packed[at]
+    let header_size: u64 = if control == 0 { 1 } else if control < 0x80 { 3 } else if control < NEW_PROPERTIES { 10 } else { 11 }
+    if at + header_size > end { fail .Truncated }
+    if control == 0 {
+        if d.left > 0 { fail .Corrupt }
+        d.stage = .Finished
+        return at + 1
+    }
+    let size = std.bytes.load_u16_be(packed, at + 1).to_u64() + 1
+    let is_stored = control < 0x80
+    if !is_stored { size += (control & 0x1f).to_u64() << 16 }
+    if size > d.left { fail .Corrupt }
+    d.left -= size
+
+    if is_stored {
+        if control == 1 {
+            d.window.reset()
+            d.format = .Lzma2(NEW_PROPERTIES)
+        } else if control > 2 || lowest_control == NEW_DICTIONARY {
+            fail .Corrupt
+        }
+        d.stage = .Stored(size)
+        return at + 3
+    }
+
+    if control < lowest_control { fail .Corrupt }
+    d.format = .Lzma2(0)
+    let packed_size = std.bytes.load_u16_be(packed, at + 3).to_u64() + 1
+    let start = at + 5
+    if control >= NEW_DICTIONARY { d.window.reset() }
+    if control >= NEW_PROPERTIES {
+        d.coder = Coder.new(read_properties(packed[start])?)
+        start += 1
+    } else if control >= 0xa0 {
+        d.coder = Coder.new(d.coder.properties)
+    }
+    if packed_size < 5 { fail .Corrupt }
+    d.stage = .Symbols { left: size, packed: packed_size - 5 }
+    d.coder.start_range(packed, start)?
+}
+
+priv fn read_properties(byte: u8) -> Properties fails { Error } {
+    let value = byte.to_u64()
+    let p = Properties { lc: value % 9, lp: value / 9 % 5, pb: value / 45 }
+    if p.pb > 4 || p.lc + p.lp > 4 { fail .Corrupt }
+    p
+}
+
+/// Checks the end of an LZMA stream or an LZMA2 chunk.
+priv fn end_symbols(mut d: Decoder, packed: [u8], from: u64, end: u64, packed_left: u64) -> u64 fails { Error } {
+    let at = from
+    let is_at_end = d.coder.is_at_end(packed, mut at)
+    if d.format is .Lzma2 {
+        if !is_at_end || at - from != packed_left { fail fault(at, end) }
+        d.stage = .Header
+        return at
+    }
+    if !is_at_end {
+        let is_marker = d.coder.reads_end_marker(packed, mut at, d.window.position)
+        if !is_marker || !d.coder.is_at_end(packed, mut at) { fail fault(at, end) }
+    }
+    d.stage = .Finished
+    at
+}
