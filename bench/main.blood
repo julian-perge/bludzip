@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 julian-perge
-
 namespace bludzip.bench
 
 @derive(std.Json)
-priv struct Manifest { schema: u64, rivals: Rivals, workloads: Vec<Workload> }
+priv struct Manifest { rivals: Rivals, workloads: Vec<Workload> }
 
 @derive(cli.Command)
 priv struct Options {

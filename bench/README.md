@@ -21,7 +21,7 @@ Save a report, change the code, and give the saved report to the next run:
 ./blood run bludzip.bench.main -- --out after.json --compare before.json
 ```
 
-The second run prints the change for each program, with a p-value. It compares only workloads that have the same input in both reports. The code of trrntzip is the same in both runs, so a change in its time shows how much the computer itself changed.
+The second run prints the change for each program, with a p-value. It compares only workloads that have the same input in both reports. The code of trrntzip is the same in both runs. When its time changes too, the computer was not in the same state, and the runner calls the comparison inconclusive.
 
 `--only disc,text` runs some of the workloads, and `--list` shows them all. `--help` shows the other options.
 

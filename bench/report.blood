@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 julian-perge
-
 namespace bludzip.bench
 
 @derive(std.Json)
@@ -69,7 +68,7 @@ priv struct TimingResources { peak_rss_max_bytes: u64, user_median_ms: f64, sys_
 priv struct Comparison { rows: Vec<ComparisonRow> }
 
 @derive(std.Json)
-priv struct ComparisonRow { name: str, baseline_median_s: f64, current_median_s: f64, verdict: str }
+priv struct ComparisonRow { name: str, baseline_median_s: f64, current_median_s: f64, significant: bool, verdict: str }
 
 priv const BUSY: str = "inconclusive, the computer was busy"
 
@@ -130,8 +129,11 @@ pub fn Report.table(r: Report) -> str {
 
 pub fn Timing.changes(t: Timing, busy: bool) -> Vec<str> {
     let .Some(c) = t.comparison else { return [] }
-    [
+    let rival_changed = c.rows.any { r => r.name != "bludzip" && r.significant }
+    let lines: Vec<str> = [
         "${r.name}: ${fixed(r.baseline_median_s, 3)} s before, ${fixed(r.current_median_s, 3)} s now, ${if busy { BUSY } else { r.verdict }}"
         for r in c.rows
     ]
+    if rival_changed && !busy { lines.push("inconclusive, because trrntzip changed too, so the computer was not the same") }
+    lines
 }

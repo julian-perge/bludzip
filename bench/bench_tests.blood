@@ -95,6 +95,19 @@ test "reads the load average of macOS and Linux" {
     assert (try { parse_load("21:25 up")?; false } catch { Stop { .. } => true })
 }
 
+priv fn changes_of(rival_changed: bool, busy: bool) -> Vec<str> {
+    let bludzip = ComparisonRow { name: "bludzip", baseline_median_s: 2.0, current_median_s: 1.0, significant: true, verdict: "2.00x faster" }
+    let comparison = Comparison { rows: [bludzip.clone(), ComparisonRow { name: "trrntzip", significant: rival_changed, ..bludzip }] }
+    Timing { host: TimingHost { loadavg_peak_1m: 1.0 }, results: [], comparison: .Some(comparison) }.changes(busy)
+}
+
+test "a change that trrntzip shows too is no change in bludzip" {
+    let alone = changes_of(false, false)
+    assert alone.len() == 2 && alone[0] == "bludzip: 2.000 s before, 1.000 s now, 2.00x faster"
+    assert changes_of(true, false)[2].starts_with("inconclusive")
+    assert changes_of(true, true)[0].ends_with("inconclusive, the computer was busy")
+}
+
 test "names the faster program from the side of bludzip" {
     let speedup = std.perf.stats.PerfVerdict.Slower { ratio: 0.5, ci_lo: 0.4, ci_hi: 0.625 }
     assert verdict(speedup, false) == "bludzip is faster, 2.00x the speed (95% CI 1.60 to 2.50)"
