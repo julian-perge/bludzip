@@ -88,7 +88,7 @@ In folders, bludzip takes `.7z` files only with `-7`. When you name a symbolic l
 With `-r`, bludzip removes each `.7z` file after these steps:
 
 1. It flushes the zip file to the disk, and opens every entry again. The operating system can answer these reads from its memory.
-2. It unpacks every entry, and compares its name, size and CRC32 with the header of the `.7z` file. When the zip file was there before, bludzip also compresses the data again and compares every byte of the zip file with what it would write. That takes about as long as a conversion.
+2. It unpacks every entry, and compares its name, size and CRC32 with the header of the `.7z` file. When `game.zip` was there before, bludzip makes the zip file again next to it, and compares every byte of the two. So this takes the time and the disk space of a conversion.
 3. It checks that no other program changed the `.7z` file in the meantime.
 
 When a step fails, the `.7z` file stays. `-r` refuses symbolic links, and archives with bytes that belong to no file. It accepts the signature that the old program torrent7z puts at the end of an archive. It never removes a `.zip` file. The zip file does not have the times and attributes that a `.7z` file stores, so keep the `.7z` file when you need them.

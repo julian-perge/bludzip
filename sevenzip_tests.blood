@@ -589,6 +589,21 @@ test "removes the archive only when its zip file has the deflate stream of Torre
     }
 }
 
+test "does not remove the archive when its zip file has other data with the same CRC32" {
+    let data = std.bytes.of_str("my only copy of this text 12345 ")
+    let other = data.clone()
+    for (i, change) in [(0u64, 0x41u8), (1, 0x06), (2, 0x71), (3, 0xdb), (4, 0x01)] { other[i] = other[i] ^ change }
+    assert std.hash.crc32(data) == std.hash.crc32(other) && data != other
+    let input = sealed(parts_of([Item { name: "a", data }]))
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("in.7z", input)?
+        std.sys.Fs.write("in.zip", expected([Item { name: "a", data: other }])?)?
+        assert message_of_convert(remove: true)? == "the check of in.zip failed, so the .7z file stays"
+        assert names()? == ["in.7z", "in.zip"].to_vec()
+        assert std.sys.Fs.read("in.7z")? == input
+    }
+}
+
 test "removes an archive that torrent7z signed, but not one with a signature that is not at the end" {
     let whole = sealed(parts_of(mixed()))
     for version in [1u8, 3] {

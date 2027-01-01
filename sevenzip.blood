@@ -153,14 +153,15 @@ priv fn convert_to(
     ]
     if entries.len() == 0xffff { fail Error.UnsupportedCount }
 
-    let is_made = false
-    if !is_there(zip)? {
+    if is_there(zip)? {
+        require_same_files(zip, entries, options.strip_directories)?
+        if !options.remove { return .AlreadyConverted }
+    } else {
         report(.Started)
         for step in steps { if step.dropped { report(.Dropped { name: files[step.entry].name }) } }
         for entry in entries { report(.Adding { name: entry.name, old_name: files[entry.file].name, size: entry.size() }) }
-        is_made = make(zip, source, entries, options.remove, stopped)?
     }
-    if !is_made { check_existing(zip, entries, options, stopped)? }
+    let is_made = make(zip, source, entries, options, stopped)?
     if options.remove {
         sync_folder_of(zip)
         if !source.is_unchanged()? { fail Error.Changed }
@@ -201,9 +202,10 @@ priv fn is_there(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError
     true
 }
 
-/// Writes the zip file, and returns false when another program put one there in the meantime.
+/// Writes the zip file, and returns false when there is one already. That one must have the same
+/// files, and with [[Options.remove]] also the same bytes as the new one.
 priv fn make(
-    zip: str, source: Source, entries: [Entry], check: bool, stopped: || -> bool from { stopped },
+    zip: str, source: Source, entries: [Entry], options: Options, stopped: || -> bool from { stopped },
 ) -> bool needs { bludzip.Owners, std.sys.Fs } fails { Error, std.sys.IoError } {
     let folder = std.path.parent(zip) ?? "."
     let (pid, nonce) = std.sys.Fs.temp_seed("bludzip")
@@ -227,8 +229,8 @@ priv fn make(
         // Nothing goes through `parking`.
         repack(source.archive, Files { source: source.file, target, parking: target }, entries, turns, stopped)?
     }
-    std.sys.Fs.sync(target, if check { .Stable } else { .Ordered })?
-    if check { check_data(zip, target, entries, .Contents, stopped)? }
+    std.sys.Fs.sync(target, if options.remove { .Stable } else { .Ordered })?
+    if options.remove { check_data(zip, target, entries, stopped)? }
     if stopped() { fail Error.Stopped }
     if !source.is_unchanged()? { fail Error.Changed }
 
@@ -238,15 +240,19 @@ priv fn make(
     }
     // The zip file exists now, or the file system has no hard links. Then a tiny window remains
     // between the next two steps.
-    if is_there(zip)? { return false }
+    if is_there(zip)? {
+        require_same_files(zip, entries, options.strip_directories)?
+        if options.remove { require_same_bytes(zip, target, stopped)? }
+        return false
+    }
     std.sys.Fs.rename(temp, zip)?
     temp_is_there = false
     true
 }
 
-/// Checks a zip file that this conversion did not make.
-priv fn check_existing(
-    zip: str, entries: [Entry], options: Options, stopped: || -> bool from { stopped },
+/// Fails unless the file at `zip` is a TorrentZip file with these entries.
+priv fn require_same_files(
+    zip: str, entries: [Entry], strip_directories: bool,
 ) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let kind = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(zip))).ok()
     if !(kind is .Some(stat) && stat.kind is .File) { fail Error.OtherZip { zip: zip.clone() } }
@@ -256,11 +262,31 @@ priv fn check_existing(
         std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: zip.clone() },
         _ => fail Error.OtherZip { zip: zip.clone() },
     }
-    if !describes(found, entries, options.strip_directories) { fail Error.OtherZip { zip: zip.clone() } }
-    if options.remove {
-        std.sys.Fs.sync(file, .Stable)?
-        check_data(zip, file, entries, .EveryByte, stopped)?
+    if !describes(found, entries, strip_directories) { fail Error.OtherZip { zip: zip.clone() } }
+}
+
+/// Fails unless the file at `zip` has the same bytes as the new zip file `made`. The CRC32 values
+/// alone could be the same for other data.
+priv fn require_same_bytes(
+    zip: str, made: std.os.Fd, stopped: || -> bool from { stopped },
+) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let file = std.sys.Fs.open(zip, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.sync(file, .Stable)?
+    let found = std.bytes.Bytes.with_capacity(CHUNK)
+    let wanted = std.bytes.Bytes.with_capacity(CHUNK)
+    let size = std.sys.Fs.size(made)?
+    let at = 0u64
+    while at < size {
+        if stopped() { fail Error.Stopped }
+        let len = std.num.min(CHUNK, size - at)
+        found.clear()
+        wanted.clear()
+        let _ = std.sys.Fs.read_at(file, at, len, mut found)?
+        if std.sys.Fs.read_at(made, at, len, mut wanted)? < len || !std.bytes.eq(found, wanted) { fail Error.BadZip { zip: zip.clone() } }
+        at += len
     }
+    if std.sys.Fs.size(file)? != size { fail Error.BadZip { zip: zip.clone() } }
 }
 
 /// Whether `zip` is a valid TorrentZip file with exactly these entries. This looks at its central
@@ -274,46 +300,26 @@ priv fn describes(zip: bludzip.zip.Archive, entries: [Entry], strip_directories:
     true
 }
 
-@derive(Copy, Eq)
-priv enum Check {
-    /// Enough for a zip file that this conversion just wrote.
-    Contents,
-    /// Also compresses the data again, and compares the file with what this conversion writes.
-    EveryByte,
-}
-
-/// Unpacks every entry of the zip file `zip`, open as `file`, and compares it with `entries`.
+/// Unpacks every entry of the new zip file, open as `file`, and compares it with `entries`.
 priv fn check_data(
-    zip: str, file: std.os.Fd, entries: [Entry], check: Check, stopped: || -> bool from { stopped },
+    zip: str, file: std.os.Fd, entries: [Entry], stopped: || -> bool from { stopped },
 ) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     try {
         let found = bludzip.zip.Archive.read(file)?
         // The names have no directories any more when the user wanted that, so both answers agree.
-        if !describes(found, entries, false) || !found.has_canonical_headers(file)? { fail Error.BadZip { zip: zip.clone() } }
-        let encoder = bludzip.deflate.Encoder.new()
+        if !describes(found, entries, false) { fail Error.BadZip { zip: zip.clone() } }
         let data: Vec<u8> = []
-        let packed: Vec<u8> = []
+        let ends: Vec<u64> = []
         for i in 0..entries.len() {
             let reader = found.open(file, i)?
-            let at = found.entries[i].canonical_data_at()
-            let end = at + found.entries[i].packed
             reader.fill(mut data)?
             while !data.is_empty() {
                 if stopped() { fail Error.Stopped }
-                if check is .EveryByte {
-                    encoder.write(data, mut packed)
-                    if !bludzip.zip.holds(file, at, packed)? { fail Error.BadZip { zip: zip.clone() } }
-                    at += packed.len()
-                    packed.clear()
-                }
                 reader.fill(mut data)?
             }
-            if check is .EveryByte {
-                encoder.finish(mut packed)
-                if at + packed.len() != end || !bludzip.zip.holds(file, at, packed)? { fail Error.BadZip { zip: zip.clone() } }
-                packed.clear()
-            }
+            ends.push(reader.end(found.entries[i])?)
         }
+        found.check_filled(ends)?
     } catch {
         std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
         Error.Stopped => fail Error.Stopped,
