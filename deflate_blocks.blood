@@ -173,11 +173,11 @@ priv fn build_codes(counts: [u32], longest: u64, mut codes: [Code]) -> u64 {
 }
 
 /// Makes room for the codes that were cut to `longest` bits by making shorter codes longer, then
-/// hands out the lengths again, the longest to the lightest symbols.
+/// hands out the lengths again, the longest to the lightest symbols. The two nodes below a parent
+/// are equally deep, so `too_long` is even.
 @cold
 priv fn shorten(order: [u16], symbols: u64, longest: u64, too_long: u64, mut per_length: [u64], mut depths: [u8]) {
-    let moves = (too_long + 1) / 2
-    for _ in 0..moves {
+    for _ in 0..too_long / 2 {
         let length = longest - 1
         while per_length[length] == 0 { length -= 1 }
         per_length[length] -= 1
