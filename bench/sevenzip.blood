@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+namespace bludzip.bench
+
+/// How 7-Zip packs a workload. Its bytes depend on the version of 7-Zip, but the TorrentZip file
+/// that comes out of it depends only on the names and the data. So that file is what the manifest
+/// pins.
+@derive(std.Json)
+pub struct Archive {
+    pub method: str
+    pub level: u64
+    pub dictionary_mib: u64
+    pub output_sha256: str
+}
+
+/// The archive that this computer made for a workload.
+@derive(Eq, std.Json)
+pub struct Packed {
+    pub sevenzip: str
+    pub switches: str
+    /// The method and the dictionary that 7-Zip shows for the archive. It makes the dictionary
+    /// smaller when there is less data.
+    pub method: str
+    pub output_sha256: str
+    pub sha256: str
+}
+
+pub struct SevenZip { pub path: str, pub version: str }
+
+pub fn find_sevenzip() -> Option<SevenZip> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Stop, std.sys.IoError } {
+    for name in ["7zz", "7z"] {
+        if std.sys.which(name, .BinaryOnly) is .Some(path) {
+            let version = parse_version(output_of(".", [path.clone()])?)?
+            return .Some(SevenZip { path, version })
+        }
+    }
+    .None
+}
+
+priv fn parse_version(banner: str) -> str fails { Stop } {
+    for line in banner.lines() {
+        if line.starts_with("7-Zip") { return line.split(" : ")[0].trim().clone() }
+    }
+    fail Stop { why: "7-Zip shows no version" }
+}
+
+priv fn Archive.switches(a: Archive) -> Vec<str> {
+    [
+        "-t7z", "-m0=${a.method}:d${a.dictionary_mib}m", "-mx${a.level}",
+        // One solid block, with the files sorted by extension.
+        "-ms=on", "-mqs=on",
+        // No filter for programs, no times, and the same number of threads on every computer.
+        "-mf=off", "-mtm=off", "-mmt2",
+        "-bd", "-bso0",
+    ]
+}
+
+pub fn make_archive(
+    path: str, w: Workload, archive: Archive, sevenzip: SevenZip,
+) -> Input needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let switches = archive.switches()
+    let recipe = std.text.join(switches, " ")
+    let record = "$path.json"
+    if std.sys.Fs.exists(path)? && std.sys.Fs.exists(record)? {
+        let made = read_json<Packed>(record)?
+        let is_same = made.sevenzip == sevenzip.version && made.switches == recipe && made.output_sha256 == archive.output_sha256
+        if is_same && sha256_of(path)? == made.sha256 { return packed_input(path, made) }
+    }
+
+    std.sys.Stdio.eprintln("${w.id}: making the input")
+    let folder = "$path.files"
+    // 7-Zip would add the files to an archive that exists.
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? }
+    std.sys.Fs.make_dir_all(folder)?
+    write_files(folder, w)?
+    let pack: Vec<str> = [sevenzip.path.clone(), "a"]
+    for switch in switches { pack.push(switch.clone()) }
+    pack.push(path.clone())
+    pack.push("*")
+    let _ = output_of(folder, pack)?
+    std.sys.Fs.remove_tree(folder)?
+
+    let listing = parse_listing(output_of(".", [sevenzip.path.clone(), "l", "-slt", path.clone()])?)
+    if listing_fault(listing, w, archive) is .Some(why) { fail Stop { why: "${w.id}: $why" } }
+    let made = Packed {
+        sevenzip: sevenzip.version.clone(), switches: recipe, method: listing.method,
+        output_sha256: archive.output_sha256.clone(), sha256: sha256_of(path)?,
+    }
+    std.sys.write_text(record, std.json.encode(made))?
+    packed_input(path, made)
+}
+
+priv fn packed_input(path: str, packed: Packed) -> Input {
+    Input { path: path.clone(), sha256: packed.sha256.clone(), packed: .Some(packed.clone()) }
+}
+
+priv struct Listing { method: str = "", blocks: str = "", names: Vec<str> = [] }
+
+/// `7zz l -slt` shows the archive, a line of dashes and then each file.
+priv fn parse_listing(text: str) -> Listing {
+    let listing = Listing {}
+    let in_files = false
+    for line in text.lines() {
+        if line.starts_with("----------") { in_files = true }
+        let .Ok(equals) = (try line.find(" = ")) else { continue }
+        let value = line[equals + 3..].trim()
+        match line[..equals] {
+            "Path" if in_files => listing.names.push(value.clone()),
+            "Method" if !in_files => listing.method = value.clone(),
+            "Blocks" if !in_files => listing.blocks = value.clone(),
+            _ => {},
+        }
+    }
+    listing
+}
+
+/// A new version of 7-Zip can have other defaults. Then the workload would measure something else.
+priv fn listing_fault(l: Listing, w: Workload, archive: Archive) -> Option<str> {
+    if !l.method.starts_with("${archive.method}:") { return .Some("7-Zip used the method \"${l.method}\", not ${archive.method}") }
+    if l.blocks != "1" { return .Some("7-Zip made ${l.blocks} blocks, not one") }
+    if l.names.len() != w.files { return .Some("7-Zip packed ${l.names.len()} files, not ${w.files}") }
+    let sorted = l.names.clone()
+    sorted.sort_by { a, b => bludzip.zip.compare(std.bytes.of_str(a), std.bytes.of_str(b)) }
+    if w.files > 1 && sorted == l.names { return .Some("the files have the order of a TorrentZip file already") }
+    .None
+}
+
+/// What people do without bludzip, as one program.
+pub fn through_sevenzip(trrntzip: Program, sevenzip: SevenZip) -> Program {
+    let arguments: Vec<str> = ["unpack", sevenzip.path.clone(), trrntzip.path.clone()]
+    for argument in trrntzip.arguments { arguments.push(argument.clone()) }
+    Program {
+        name: "7-Zip, ${trrntzip.name}",
+        path: "../bin/bench",
+        arguments,
+        source: "${sevenzip.version}, ${trrntzip.source}",
+        flags: "7-Zip as installed, trrntzip ${trrntzip.flags}",
+    }
+}
+
+/// 7-Zip gets one thread, because bludzip and trrntzip use one for each file. The zip is stored:
+/// that takes less time than the fastest deflate level, which trrntzip would have to undo.
+priv fn unpack(sevenzip: str, trrntzip: [str], folder: str) needs { std.sys.Process } fails { Stop, std.sys.IoError } {
+    let _ = output_of(folder, [sevenzip.clone(), "x", "-mmt1", "-bd", "-bso0", "-onew", "in.7z"])?
+    // From inside the new folder, so that its name does not get into the zip.
+    let _ = output_of("$folder/new", [sevenzip.clone(), "a", "-tzip", "-mx0", "-mmt1", "-bd", "-bso0", "../in.zip", "*"])?
+    let convert = trrntzip.to_vec()
+    convert.push("$folder/in.zip")
+    let _ = output_of(".", convert)?
+}
