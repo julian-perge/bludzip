@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+// Copyright (C) 2005 - 2024 TorrentZip Team (StatMat, shindakun,
+// Ultrasubmarine, r3nh03k, goosecreature, gordonj, 0-wiz-0, A.Miller)
+namespace bludzip
+
+priv struct Result { status: u8, out: str, err: str }
+
+priv fn captured(args: [str], input: str = "") -> Result needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed } {
+    provide { std.sys.Clock.Fixed, std.sys.Signals.Test, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(input)
+        let ending = run(args, [.Int, .Term, .Hup])
+        Result { status: ending.status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+priv struct Fixtures { small: Vec<u8>, small_done: Vec<u8>, dupe: Vec<u8> }
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("fixtures/$name")? }
+
+priv fn load() -> Fixtures needs { std.sys.Fs } fails { std.sys.IoError } {
+    Fixtures { small: fixture("small.zip")?, small_done: fixture("small.tzip")?, dupe: fixture("dupe.zip")? }
+}
+
+test "shows its version and its help" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for flag in ["-v", "-V", "--version", "-qv"] {
+            let got = captured([flag.clone()])?
+            assert got.status == 0 && got.out == "bludzip 0.0.1\n"
+        }
+        for flag in ["-h", "-?", "--help", "-sh"] {
+            let got = captured([flag.clone()])?
+            assert got.status == 0 && got.out.contains("\n$USAGE\n") && got.out.contains("\n  -jN ")
+        }
+    }
+}
+
+test "refuses a command that it does not understand, and converts nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let files = load()?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("a.zip", files.small)?
+            let cases: [([str], str)] = [
+                ([], "no zip file or folder given"),
+                (["-q"], "no zip file or folder given"),
+                (["-x", "a.zip"], "unknown option -x"),
+                (["-qx", "a.zip"], "unknown option -qx"),
+                (["a.zip", "--force"], "unknown option --force"),
+                (["-\u{e9}", "a.zip"], "unknown option -\u{e9}"),
+                (["-", "a.zip"], "\"-\" is no file, and bludzip does not read from standard input"),
+                (["-j", "4", "a.zip"], "-j needs a number from 1 to 64 right after it, such as -j4"),
+                (["-j0", "a.zip"], "-j needs a number from 1 to 64 right after it, such as -j4"),
+                (["-j65", "a.zip"], "-j needs a number from 1 to 64 right after it, such as -j4"),
+            ]
+            for (args, why) in cases {
+                let got = captured(args)?
+                assert got.status == 1 && got.out == ""
+                assert got.err == "bludzip: $why\n$USAGE\n"
+            }
+            assert std.sys.Fs.read("a.zip")? == files.small
+        }
+    }
+}
+
+test "converts a zip file in place once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let files = load()?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("a.zip", files.small)?
+            let first = captured(["a.zip"])?
+            assert first.status == 0 && first.out == "a.zip: converted\n" && first.err == ""
+            assert std.sys.Fs.read("a.zip")? == files.small_done
+            let second = captured(["a.zip"])?
+            assert second.status == 0 && second.out == "a.zip: already a TorrentZip file\n"
+            assert std.sys.Fs.read("a.zip")? == files.small_done
+        }
+    }
+}
+
+test "fails with a message and leaves the file alone" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("a.zip", b"PK, but this is no zip file".to_vec())?
+        let got = captured(["a.zip"])?
+        assert got.status == 1 && got.out == ""
+        assert got.err == "bludzip: a.zip: not a zip file, or its end is missing\n"
+        assert std.sys.Fs.read_text("a.zip")? == "PK, but this is no zip file"
+        let missing = captured(["b.zip"])?
+        assert missing.status == 1 && missing.out == ""
+        assert missing.err == "bludzip: b.zip: No such file or directory\n"
+    }
+}
+
+priv struct Case {
+    name: str
+    args: Vec<str>
+    /// Where each file stands, with its fixture before and after the run.
+    files: Vec<(str, str, str)>
+    out: str
+    err: str = ""
+    status: u8 = 0
+}
+
+/// The cases of trrntzip that are about its options. The files must change as they do there. The
+/// messages are those of bludzip.
+priv fn trrntzip_cases() -> Vec<Case> { [
+    Case {
+        name: "cli-d", args: ["-d", "-l", "directories.zip"],
+        files: [("directories.zip", "directories.tzip", "no-directories.tzip")],
+        out: "directories.zip: converted\n",
+    },
+    Case {
+        name: "cli-f", args: ["-f", "-l", "small.zip"],
+        files: [("small.zip", "small-modified.tzip", "small.tzip")],
+        out: "small.zip: converted\n",
+    },
+    Case {
+        name: "directories-2-d", args: ["-l", "-d", "directories-2.zip"],
+        files: [("directories-2.zip", "directories-2.tzip", "empty.tzip")],
+        out: "directories-2.zip: converted\n",
+    },
+    Case {
+        name: "cli-e", args: ["-eerror.log", "-l", "-g", "dupe.zip"],
+        files: [("dupe.zip", "dupe.zip", "dupe.zip")],
+        out: "", err: "bludzip: dupe.zip: \"abc\": the archive has more than one entry with this name\n", status: 1,
+    },
+    Case {
+        name: "cli-e-2", args: ["-e", "-l", "-g", "dupe.zip"],
+        files: [("dupe.zip", "dupe.zip", "dupe.zip")],
+        out: "", err: "bludzip: dupe.zip: \"abc\": the archive has more than one entry with this name\n", status: 1,
+    },
+    Case {
+        name: "cli-q", args: ["-q", "-l", "dir"],
+        files: [
+            ("dir/another.zip", "small.zip", "small.tzip"),
+            ("dir/moretorrentzip.zip", "small.tzip", "small.tzip"),
+            ("dir/sub/one.zip", "small.zip", "small.tzip"),
+            ("dir/sub/torrentzip.zip", "small.tzip", "small.tzip"),
+        ],
+        out: "dir/another.zip: converted\ndir/sub/one.zip: converted\n2 converted, 2 already done, 0 refused, 0 failed\n",
+    },
+    Case {
+        name: "cli-s", args: ["-s", "-l", "dir"],
+        files: [
+            ("dir/another.zip", "small.zip", "small.tzip"),
+            ("dir/moretorrentzip.zip", "small.tzip", "small.tzip"),
+            ("dir/sub/one.zip", "small.zip", "small.zip"),
+            ("dir/sub/torrentzip.zip", "small.tzip", "small.tzip"),
+        ],
+        out: "dir/another.zip: converted\ndir/moretorrentzip.zip: already a TorrentZip file\n1 converted, 1 already done, 0 refused, 0 failed\n",
+    },
+    Case {
+        name: "recurse", args: ["-l", "dir"],
+        files: [
+            ("dir/CaSe.ZiP", "small.zip", "small.tzip"),
+            ("dir/p", "small.zip", "small.zip"),
+            ("dir/skip.bin", "small.zip", "small.zip"),
+            ("dir/sub/small.zip", "small.zip", "small.tzip"),
+        ],
+        out: "dir/CaSe.ZiP: converted\ndir/sub/small.zip: converted\n2 converted, 0 already done, 0 refused, 0 failed\n",
+    },
+    Case {
+        name: "recursive", args: ["-l", "dir"],
+        files: [
+            ("dir/another.zip", "small.zip", "small.tzip"),
+            ("dir/moretorrentzip.zip", "small.tzip", "small.tzip"),
+            ("dir/sub/one.zip", "small.zip", "small.tzip"),
+            ("dir/sub/torrentzip.zip", "small.tzip", "small.tzip"),
+        ],
+        out: "dir/another.zip: converted\ndir/moretorrentzip.zip: already a TorrentZip file\ndir/sub/one.zip: converted\ndir/sub/torrentzip.zip: already a TorrentZip file\n2 converted, 2 already done, 0 refused, 0 failed\n",
+    },
+    Case {
+        name: "direct", args: ["-l", "small.bin"],
+        files: [("small.bin", "small.zip", "small.tzip")],
+        out: "small.bin: converted\n",
+    },
+] }
+
+test "changes the files that trrntzip changes for the same options" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for case in trrntzip_cases() {
+            let before = [fixture(old)? for (_, old, _) in case.files]
+            let after = [fixture(new)? for (_, _, new) in case.files]
+            provide { std.sys.MemFs } {
+                std.sys.Fs.make_dir_all("dir/sub")?
+                for i in 0..case.files.len() { std.sys.Fs.write(case.files[i].0, before[i].clone())? }
+                let got = captured(case.args)?
+                assert "${case.name}: ${got.status}\n${got.out}${got.err}" == "${case.name}: ${case.status}\n${case.out}${case.err}"
+                for i in 0..case.files.len() { assert std.sys.Fs.read(case.files[i].0)? == after[i] }
+                assert std.sys.Fs.exists("error.log")? == (case.name == "cli-e")
+            }
+        }
+    }
+}
+
+test "goes on after a file that it cannot convert, and counts the results" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let files = load()?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("1.zip", files.dupe)?
+            std.sys.Fs.write("2.zip", files.small)?
+            std.sys.Fs.write("3.zip", files.small_done)?
+            let got = captured(["1.zip", "missing.zip", "2.zip", "3.zip", "--", "-4.zip"])?
+            assert got.status == 1
+            assert got.out == "2.zip: converted\n3.zip: already a TorrentZip file\n1 converted, 1 already done, 1 refused, 2 failed\n"
+            assert got.err.contains("bludzip: missing.zip: No such file") && got.err.contains("bludzip: 1.zip: \"abc\"")
+            assert got.err.contains("bludzip: -4.zip: No such file")
+            assert std.sys.Fs.read("2.zip")? == files.small_done
+        }
+    }
+}
+
+test "writes a log and an error log on request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let files = load()?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("logs")?
+            std.sys.Fs.write("bad.zip", files.dupe)?
+            std.sys.Fs.write("good.zip", files.small)?
+            assert captured(["-llogs", "bad.zip", "good.zip"])?.status == 1
+            let error = "1970-01-01T00:00:00Z bad.zip: \"abc\": the archive has more than one entry with this name\n"
+            assert std.sys.Fs.read_text("logs/error.log")? == error
+            let log = std.sys.Fs.read_text("logs/bludzip_1970-01-01T00-00-00Z.log")?
+            assert log.contains(error) && log.contains("Z good.zip: added test.txt (31 bytes)\n")
+            assert log.ends_with("Z good.zip: converted\n1970-01-01T00:00:00Z 1 converted, 0 already done, 1 refused, 0 failed\n")
+
+            let no_folder = captured(["-lnowhere", "-f", "good.zip"])?
+            assert no_folder.status == 1 && no_folder.out == ""
+            assert captured(["-llogs", "-e", "-g", "-d", "bad.zip"])?.status == 1
+            assert std.sys.Fs.read_text("logs/error.log")? == error
+        }
+    }
+}
+
+test "asks before it goes on with an error log that has errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let files = load()?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("a.zip", files.small)?
+            std.sys.Fs.write("old.log", b"an error\n".to_vec())?
+            for answer in ["", "\n", "n\n"] {
+                let got = captured(["-eold.log", "a.zip"], answer)?
+                assert got.status == 1 && got.out == "" && got.err.contains("old.log has errors of an earlier run")
+                assert std.sys.Fs.read("a.zip")? == files.small
+            }
+            assert captured(["-eold.log", "a.zip"], "Y\n")?.out == "a.zip: converted\n"
+            let unasked = captured(["-eold.log", "-g", "a.zip"])?
+            assert unasked.status == 0 && unasked.err == ""
+        }
+    }
+}
+
+test "converts the files also when nobody can read the messages, but does not call it a success" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let files = load()?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("a.zip", files.small)?
+            std.sys.Fs.write("b.zip", files.small)?
+            provide { std.sys.Clock.Fixed, std.sys.Signals.Test, std.sys.Stdio.Full } {
+                assert run(["a.zip", "b.zip"], [.Int]).status == 1
+            }
+            for name in ["a.zip", "b.zip"] { assert std.sys.Fs.read(name)? == files.small_done }
+        }
+    }
+}

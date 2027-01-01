@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+
+/// Converts many zip files in one run. It first lists the files, so that no file is in the list
+/// twice, and then gives each file to one worker.
+namespace bludzip.batch
+
+pub const MAX_WORKERS: u64 = 64
+
+/// How long a signal can wait until the run notices it.
+priv const SIGNAL_POLL_NS: u64 = 100_000_000
+
+@derive(Copy)
+pub struct Settings {
+    pub convert: bludzip.zip.Options = .{}
+    pub enter_subfolders: bool = true
+    /// Leave out the files that are TorrentZip files already.
+    pub quiet: bool = false
+    pub workers: u64 = 1
+}
+
+@derive(Copy)
+pub struct Ending {
+    pub status: u8
+    pub signal: Option<std.sys.Signal> = .None
+}
+
+/// Tells two files apart. File systems that merge several disks can give two files one number, so
+/// the size and the times count too.
+@derive(Copy, Eq, Hash)
+priv struct Identity {
+    id: std.sys.FileId
+    size: u64
+    modified: std.time.Timestamp
+    changed: std.time.Timestamp
+}
+
+priv struct Batch {
+    files: Vec<str> = []
+    seen: Map<Identity, str> = Map.new()
+    checked_folders: Set<str> = Set.new()
+    refused: u64 = 0
+    failed: u64 = 0
+}
+
+priv enum Result {
+    Converted,
+    AlreadyTorrentZip,
+    Refused { why: str },
+    Failed { why: str },
+    NotFinished,
+}
+
+priv struct Finished {
+    path: str
+    result: Result
+    notes: Vec<str>
+}
+
+/// Converts the zip files at `paths` and in the folders at `paths`. A file that cannot be converted
+/// does not stop the others. A signal from `watcher` does: the files in work stay as they were.
+pub fn run(
+    paths: [str], settings: Settings, watcher: std.sys.SignalWatcher, mut journal: Journal,
+) -> Ending needs { std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    let batch = Batch {}
+    let has_folder = false
+    for path in paths {
+        if batch.add_argument(path, settings, mut journal) is .Some(.Dir) { has_folder = true }
+    }
+    let converted = 0u64
+    let already = 0u64
+    let not_finished = 0u64
+    let signal: Option<std.sys.Signal> = .None
+
+    let stop = std.sync.Atomic.new(false)
+    let results = std.sync.Channel.unbounded<Finished>()
+    let keep_notes = journal.log.is_some()
+    let files = batch.files.clone()
+    scope {
+        let work = fork {
+            std.tasks.for_n_unordered(files.len(), settings.workers) { i =>
+                let _ = results.try_send(convert_one(files[i], settings.convert, keep_notes, stop))
+            }
+            results.close()
+        }
+        loop {
+            if signal.is_none() {
+                signal = (try std.sys.Signals.try_recv(watcher)).ok() ?? .None
+                if signal is .Some(s) {
+                    stop.store(true, .Release)
+                    journal.complain("stopped by ${name_of(s)}")
+                }
+            }
+            match results.recv_timeout(SIGNAL_POLL_NS) {
+                .Err(.Timeout) => {},
+                .Err(.Closed) => break,
+                .Ok(Finished { path, result, notes }) => {
+                    for note in notes { journal.note(note) }
+                    match result {
+                        .Converted => {
+                            converted += 1
+                            journal.say("$path: converted")
+                        },
+                        .AlreadyTorrentZip => {
+                            already += 1
+                            if !settings.quiet { journal.say("$path: already a TorrentZip file") }
+                        },
+                        .Refused { why } => batch.refuse(why, mut journal),
+                        .Failed { why } => batch.fail_with(why, mut journal),
+                        .NotFinished => not_finished += 1,
+                    }
+                },
+            }
+        }
+        work.join_ok()
+    }
+    results.release()
+
+    if has_folder || paths.len() > 1 {
+        let rest = if not_finished > 0 { ", $not_finished not finished" } else { "" }
+        journal.say("$converted converted, $already already done, ${batch.refused} refused, ${batch.failed} failed$rest")
+    }
+    Ending { status: if batch.refused + batch.failed + not_finished > 0 { 1 } else { 0 }, signal }
+}
+
+priv fn name_of(s: std.sys.Signal) -> str {
+    match s {
+        .Int => "SIGINT",
+        .Term => "SIGTERM",
+        .Hup => "SIGHUP",
+        other => "signal ${other.number()}",
+    }
+}
+
+priv fn convert_one(
+    path: str, options: bludzip.zip.Options, keep_notes: bool, stop: std.sync.Atomic<bool>,
+) -> Finished needs { std.sys.Fs } {
+    let notes: Vec<str> = []
+    if stop.load(.Acquire) { return Finished { path: path.clone(), result: .NotFinished, notes } }
+    let result: Result = try {
+        let outcome = bludzip.zip.convert(path, options, { event => if keep_notes { describe(path, event, mut notes) } }, || stop.load(.Acquire))?
+        match outcome {
+            .AlreadyTorrentZip => .AlreadyTorrentZip,
+            .Rewritten { .. } => .Converted,
+        }
+    } catch {
+        std.sys.IoError { kind, path: at } => .Failed { why: explain(path, std.sys.IoError { kind, path: at }) },
+        bludzip.zip.Error.Stopped => .NotFinished,
+        e => .Refused { why: "$path: $e" },
+    }
+    Finished { path: path.clone(), result, notes }
+}
+
+priv fn describe(path: str, event: bludzip.zip.Event, mut notes: Vec<str>) {
+    match event {
+        .Started | .Added => {},
+        .Dropped { name } => notes.push("$path: removed the directory entry ${std.text.from_utf8_lossy(name)}"),
+        .Adding { name, old_name, size } => {
+            let was = if std.bytes.eq(name, old_name) { "" } else { ", was ${std.text.from_utf8_lossy(old_name)}" }
+            notes.push("$path: added ${std.text.from_utf8_lossy(name)} ($size bytes$was)")
+        },
+    }
+}
+
+/// The error with the file that the run was at, when it names another one, such as the temporary file.
+priv fn explain(path: str, e: std.sys.IoError) -> str { if e.path == path { "$e" } else { "$path: $e" } }
+
+priv fn Batch.refuse(mut b: Batch, why: str, mut journal: Journal) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    b.refused += 1
+    journal.complain(why)
+}
+
+priv fn Batch.fail_with(mut b: Batch, why: str, mut journal: Journal) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    b.failed += 1
+    journal.complain(why)
+}
+
+/// Like trrntzip, follow a symbolic link here, and take a file with any name.
+priv fn Batch.add_argument(
+    mut b: Batch, path: str, settings: Settings, mut journal: Journal,
+) -> Option<std.sys.FileKind> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        e => {
+            b.fail_with(explain(path, e), mut journal)
+            return .None
+        },
+    }
+    match stat.kind {
+        .Dir => b.add_folder(path, settings, mut journal),
+        .File => {
+            let parent = std.path.parent(path) ?? ""
+            let folder = if parent.is_empty() { "." } else { parent }
+            if !b.checked_folders.contains(folder) {
+                // The file can be readable in a folder that is not.
+                b.report_leftovers(folder, std.sys.Fs.list(folder) ?? [], mut journal)
+            }
+            b.add_file(path, stat, mut journal)
+        },
+        _ => b.refuse("$path: not a regular file", mut journal),
+    }
+    .Some(stat.kind)
+}
+
+priv fn Batch.add_file(mut b: Batch, path: str, stat: std.sys.Stat, mut journal: Journal) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if stat.file_id() is .Some(id) {
+        let identity = Identity { id, size: stat.len, modified: stat.modified, changed: stat.changed }
+        if b.seen.lookup(identity) is .Some(first) {
+            if first != path { journal.say("$path: the same file as $first") }
+            return
+        }
+        b.seen.insert(identity, path.clone())
+    }
+    b.files.push(path.clone())
+}
+
+/// Adds the zip files in a folder, in the order of trrntzip. Like trrntzip, it follows no links here.
+priv fn Batch.add_folder(
+    mut b: Batch, folder: str, settings: Settings, mut journal: Journal,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let listing = std.sys.Fs.list_lossless(folder) catch {
+        e => {
+            b.fail_with(explain(folder, e), mut journal)
+            return
+        },
+    }
+    b.report_leftovers(folder, listing.entries, mut journal)
+    for raw in listing.invalid {
+        let name = std.text.from_utf8_lossy(raw)
+        if is_zip_name(name) { b.fail_with("${std.path.join(folder, name)}: the file name is not valid UTF-8", mut journal) }
+    }
+    listing.entries.sort_by { x, y => bludzip.zip.compare(x.name, y.name) }
+    for entry in listing.entries {
+        let path = std.path.join(folder, entry.name)
+        match entry.kind {
+            .Dir => if settings.enter_subfolders { b.add_folder(path, settings, mut journal) },
+            .Symlink => if is_zip_name(entry.name) || (settings.enter_subfolders && leads_to_folder(path)) {
+                journal.say("$path: skipped, because it is a symbolic link")
+            },
+            .File => if is_zip_name(entry.name) {
+                match try std.sys.Fs.stat(path) {
+                    .Ok(stat) => b.add_file(path, stat, mut journal),
+                    .Err(e) => b.fail_with(explain(path, e), mut journal),
+                }
+            },
+            .Other => {},
+        }
+    }
+}
+
+priv fn leads_to_folder(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(stat) => stat.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+priv fn is_zip_name(name: str) -> bool { std.text.ascii_lower_str(name).ends_with(".zip") }
+
+priv fn Batch.report_leftovers(
+    mut b: Batch, folder: str, entries: [std.sys.DirEntry], mut journal: Journal,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !b.checked_folders.insert(folder.clone()) { return }
+    for entry in entries {
+        if entry.kind is .File && bludzip.zip.is_temporary(entry.name) {
+            journal.complain("${std.path.join(folder, entry.name)}: a temporary file of a run that is still going or was killed. Delete it if no bludzip is running.")
+        }
+    }
+}

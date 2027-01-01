@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+namespace bludzip.batch
+
+priv struct Got { ending: Ending, out: str, err: str }
+
+priv fn run_with(paths: [str], settings: Settings = .{}, signal: Option<std.sys.Signal> = .None) -> Got needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.sys.IoError } {
+    provide { std.sys.Clock.Fixed, std.sys.Signals.Test, std.sys.Stdio.Capture } {
+        let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
+        defer { let _ = try watcher.close() }
+        if signal is .Some(s) { std.sys.Signals.Test.inject(s) }
+        let journal = Journal {}
+        let ending = run(paths, settings, watcher, mut journal)
+        Got { ending, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+priv fn link(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?
+}
+
+test "converts many files with several workers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let small = std.sys.Fs.read("fixtures/small.zip")?
+        let done = std.sys.Fs.read("fixtures/small.tzip")?
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        for i in 0..50u64 { std.sys.Fs.write(dir.join("$i.zip")?, small)? }
+        let got = run_with([dir.path(), dir.path()], .{ workers: 4 })?
+        assert got.ending.status == 0
+        assert got.out.ends_with("\n50 converted, 0 already done, 0 refused, 0 failed\n")
+        for i in 0..50u64 { assert std.sys.Fs.read(dir.join("$i.zip")?)? == done }
+        assert std.sys.Fs.list(dir.path())?.len() == 50
+    }
+}
+
+test "takes two names of one file as one file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let small = std.sys.Fs.read("fixtures/small.zip")?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("dir/sub")?
+            std.sys.Fs.write("dir/a.zip", small)?
+            std.sys.Fs.write("dir/sub/twin.zip", small)?
+            std.sys.Fs.symlink("dir/a.zip", "link")?
+            let got = run_with(["dir/a.zip", "./dir/a.zip", "link", "dir"], .{ workers: 4 })?
+            assert got.ending.status == 0
+            assert got.out.contains("link: the same file as dir/a.zip\n")
+            assert got.out.ends_with("\n2 converted, 0 already done, 0 refused, 0 failed\n")
+        }
+    }
+}
+
+test "converts the file behind a symbolic link, and keeps the link" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let small = std.sys.Fs.read("fixtures/small.zip")?
+        let done = std.sys.Fs.read("fixtures/small.tzip")?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("links")?
+            std.sys.Fs.make_dir_all("real")?
+            std.sys.Fs.write("real/a", small)?
+            std.sys.Fs.symlink("../real/a", "links/a.zip")?
+            std.sys.Fs.symlink("../real", "links/folder")?
+            std.sys.Fs.symlink("nowhere", "links/broken.zip")?
+
+            let in_folder = run_with(["links"])?
+            assert in_folder.ending.status == 0
+            let skipped = "skipped, because it is a symbolic link\n"
+            assert in_folder.out == "links/a.zip: ${skipped}links/broken.zip: ${skipped}links/folder: ${skipped}0 converted, 0 already done, 0 refused, 0 failed\n"
+            assert std.sys.Fs.read("real/a")? == small
+
+            assert run_with(["links/a.zip"])?.out == "links/a.zip: converted\n"
+            assert std.sys.Fs.read_link("links/a.zip")? == "../real/a"
+            assert std.sys.Fs.read("real/a")? == done
+            assert std.sys.Fs.list("real")?.len() == 1 && std.sys.Fs.list("links")?.len() == 3
+            assert run_with(["links/broken.zip"])?.ending.status == 1
+        }
+    }
+}
+
+test "refuses to split a file from its other hard links" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let small = std.sys.Fs.read("fixtures/small.zip")?
+        let done = std.sys.Fs.read("fixtures/small.tzip")?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("a.zip", small)?
+            link("a.zip", "b.zip")?
+            std.sys.Fs.write("done.zip", done)?
+            link("done.zip", "done2.zip")?
+            let got = run_with(["a.zip", "b.zip", "done.zip"])?
+            assert got.ending.status == 1
+            assert got.err == "bludzip: a.zip: it has 2 hard links, and a conversion would leave the other names with the old file\n"
+            assert got.out == "b.zip: the same file as a.zip\ndone.zip: already a TorrentZip file\n0 converted, 1 already done, 1 refused, 0 failed\n"
+            assert std.sys.Fs.stat("a.zip")?.nlink == 2 && std.sys.Fs.read("b.zip")? == small
+        }
+    }
+}
+
+test "reports the temporary file of a killed run once, and keeps it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let small = std.sys.Fs.read("fixtures/small.zip")?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("dir")?
+            std.sys.Fs.write("dir/a.zip", small)?
+            std.sys.Fs.write("dir/b.zip", small)?
+            std.sys.Fs.write("dir/bludzip-77-123.tmp", b"half".to_vec())?
+            for paths in [["dir/a.zip"].to_vec(), ["dir/a.zip", "dir/b.zip", "dir"].to_vec()] {
+                let got = run_with(paths)?
+                assert got.ending.status == 0
+                assert got.err == "bludzip: dir/bludzip-77-123.tmp: a temporary file of a run that is still going or was killed. Delete it if no bludzip is running.\n"
+            }
+            assert std.sys.Fs.read_text("dir/bludzip-77-123.tmp")? == "half"
+        }
+    }
+}
+
+/// Gives the signal time to arrive while the first files are in work.
+priv layer SlowToOpen: std.sys.Fs needs { std.sys.Clock, std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Clock.sleep(std.time.Duration { ns: 300_000_000 })
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "a signal stops the run and leaves every file as it was" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let small = std.sys.Fs.read("fixtures/small.zip")?
+        provide { std.sys.MemFs } {
+            for name in ["a.zip", "b.zip", "c.zip"] { std.sys.Fs.write(name, small)? }
+            provide { SlowToOpen } {
+                let got = run_with(["a.zip", "b.zip", "c.zip"], .{ workers: 2 }, .Some(.Term))?
+                assert got.ending.signal == .Some(.Term) && got.ending.status == 1
+                assert got.err == "bludzip: stopped by SIGTERM\n"
+                assert got.out == "0 converted, 0 already done, 0 refused, 0 failed, 3 not finished\n"
+            }
+            for name in ["a.zip", "b.zip", "c.zip"] { assert std.sys.Fs.read(name)? == small }
+            assert std.sys.Fs.list(".")?.len() == 3
+        }
+    }
+}
