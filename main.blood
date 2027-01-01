@@ -1,0 +1,12 @@
+namespace bludzip
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("bludzip 0.0.1\n")?
+}
+
+test "prints its name and version" {
+    provide { std.sys.Stdio.Capture } {
+        main()?
+        assert std.sys.Stdio.Capture.stdout_text()? == "bludzip 0.0.1\n"
+    }
+}

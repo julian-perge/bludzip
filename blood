@@ -1,0 +1,35 @@
+#!/bin/sh
+# Runs the Blood version that package.blood pins, apart from any other Blood on
+# this computer. BLUDZIP_BLOOD_ROOT overrides the folder it is installed in.
+set -eu
+
+repo=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+version=$(sed -n 's/^ *toolchain: "\([0-9.]*\)".*/\1/p' "$repo/package.blood")
+root=${BLUDZIP_BLOOD_ROOT:-$HOME/.local/share/blood-$version}
+bin=$root/toolchains/v$version/blood
+
+if [ ! -x "$bin" ]; then
+  cat >&2 <<EOF
+./blood: Blood $version is not installed in $root. Install it with:
+  curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh -o /tmp/blood-install.sh
+  sh /tmp/blood-install.sh --version $version --root "$root"
+EOF
+  exit 1
+fi
+
+# These two commands change ~/.blood, whatever the settings below say.
+case "${1:-}" in
+  update | toolchain)
+    echo "./blood: '$1' would change ~/.blood. Change the pin in package.blood instead." >&2
+    exit 1
+    ;;
+esac
+
+# Each checkout gets its own store, outside the checkout because Blood requires that.
+BLOOD_DB=$root/stores/$(printf %s "$repo" | cksum | cut -d ' ' -f 1)
+export BLOOD_DB
+export BLOOD_CACHE_DIR="$root/cache"
+export BLOOD_PKG_CACHE="$root/cache/pkgs"
+export BLOOD_TOOLCHAIN=local
+unset BLOOD_OBJ_CACHE BLOOD_STD_STORE
+exec "$bin" "$@"
