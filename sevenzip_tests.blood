@@ -514,13 +514,34 @@ test "removes the archive after a check of every entry" {
     }
 }
 
-test "does not remove the archive when any byte of its zip file is wrong" {
+/// Where the compressed data is in a zip file without gaps.
+priv fn is_in_data(zip: bludzip.zip.Archive, at: u64) -> bool {
+    zip.entries.any { e => at >= e.header + 30 + e.name.len() && at < e.header + 30 + e.name.len() + e.packed }
+}
+
+/// Gives the zip file another attribute in its directory, and a seal that is right for it.
+priv fn with_an_attribute(zip: [u8]) -> Vec<u8> {
+    let end = zip.len() - 44
+    let central_at = std.bytes.load_u32_le(zip, end + 16).to_u64()
+    let changed = zip.to_vec()
+    changed[central_at + 38] = 0x20
+    let seal: Vec<u8> = []
+    seal.push_hex(std.hash.crc32(changed.view_of()[central_at..end]).to_u64(), 8, .Upper)
+    changed.truncate(zip.len() - 8)
+    changed.push_bytes(seal)
+    changed
+}
+
+test "does not remove the archive when a byte of its zip file is wrong outside the compressed data" {
     let input = sealed(parts_of(mixed()))
     let want = expected(mixed())?
     provide { bludzip.Owners.InMemory, std.sys.MemFs } {
-        let accepted = 0u64
+        std.sys.Fs.write("in.zip", want)?
+        let file = std.sys.Fs.open("in.zip", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let zip = bludzip.zip.Archive.read(file)?
         for at in 0..want.len() {
-            for mask in [0x01u8, 0x80] {
+            for mask in [0x01u8, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80] {
                 let damaged = want.clone()
                 damaged[at] = damaged[at] ^ mask
                 std.sys.Fs.write("in.7z", input)?
@@ -529,15 +550,16 @@ test "does not remove the archive when any byte of its zip file is wrong" {
                     assert std.sys.Fs.read("in.7z")? == input
                     continue
                 }
-                // Only the last byte of a deflate stream has bits that mean nothing. The data is
-                // right then, and a new conversion gives the right bytes.
-                accepted += 1
+                // Another deflate stream can stand for the same data. Then nothing is lost, and a new
+                // conversion gives the right bytes.
+                assert is_in_data(zip, at)
                 let _ = bludzip.zip.convert("in.zip", .{ force: true }, { _ => }, || false)?
                 assert std.sys.Fs.read("in.zip")? == want
             }
         }
-        assert accepted <= mixed().len()
         std.sys.Fs.write("in.7z", input)?
+        std.sys.Fs.write("in.zip", with_an_attribute(want))?
+        assert message_of_convert(remove: true)? == "the check of in.zip failed, so the .7z file stays"
         for extra in [0u8, 1] {
             let longer = want.clone()
             longer.push(extra)

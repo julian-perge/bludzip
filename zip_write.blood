@@ -89,16 +89,7 @@ pub fn Writer.finish_entry(mut w: Writer, crc: u32, size: u64) needs { std.sys.F
 
     let _ = std.sys.Fs.write_at(w.file, entry.header_at, local_header(entry.name, crc, packed, size))?
 
-    let large = [n for n in [size, packed, entry.header_at] if n >= LIMIT32]
-    w.central.push_u32_le(CENTRAL_SIG)
-    w.central.push_u16_le(0)
-    w.central.push_u16_le(if large.is_empty() { 20 } else { 45 })
-    push_common(mut w.central, crc, packed, size, entry.name)
-    w.central.push_u16_le(if large.is_empty() { 0 } else { (4 + 8 * large.len()).to_u16() })
-    w.central.push_bytes(NO_COMMENT_DISK_OR_ATTRIBUTES)
-    w.central.push_u32_le(clamp32(entry.header_at))
-    w.central.push_bytes(entry.name)
-    if !large.is_empty() { push_zip64(mut w.central, large) }
+    push_central_record(mut w.central, entry.name, crc, packed, size, entry.header_at)
     w.count += 1
 }
 
@@ -112,19 +103,25 @@ pub fn Writer.finish(mut w: Writer) -> u64 needs { std.sys.Fs } fails { std.sys.
     w.at
 }
 
-/// Whether `file`, which holds `archive`, has the local headers and the end records that [[Writer]]
-/// writes. The central directory has a CRC32 of its own, which [[Archive.read]] checks.
+/// Whether every byte of `file`, which holds `archive`, is what [[Writer]] writes for the same
+/// entries. It does not look at the compressed data.
 pub fn Archive.has_canonical_headers(archive: Archive, file: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data_end = 0u64
+    let central_end = archive.directory_at
+    let crc = 0u32
+    let record: Vec<u8> = []
     for entry in archive.entries {
-        let wanted = local_header(entry.name, entry.crc, entry.packed, entry.size)
-        if !holds(file, entry.header, wanted)? { return false }
+        let local = local_header(entry.name, entry.crc, entry.packed, entry.size)
+        if entry.header != data_end || !holds(file, data_end, local)? { return false }
+        data_end += local.len() + entry.packed
+        record.clear()
+        push_central_record(mut record, entry.name, entry.crc, entry.packed, entry.size, entry.header)
+        if !holds(file, central_end, record)? { return false }
+        central_end += record.len()
+        crc = std.hash.crc32_from(crc, record)
     }
-    // Only the length counts here. It depends on the place and the count, and not on the size.
-    let end_len = end_records(archive.directory_at, 0, archive.entries.len(), 0).len()
-    if archive.file_size - archive.directory_at < end_len { return false }
-    let central_size = archive.file_size - archive.directory_at - end_len
-    let end = end_records(archive.directory_at, central_size, archive.entries.len(), 0)
-    holds(file, archive.file_size - end_len, end[..end_len - CRC_DIGITS])?
+    let end = end_records(archive.directory_at, central_end - archive.directory_at, archive.entries.len(), crc)
+    data_end == archive.directory_at && central_end + end.len() == archive.file_size && holds(file, central_end, end)?
 }
 
 priv fn holds(file: std.os.Fd, at: u64, wanted: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -143,6 +140,19 @@ priv fn local_header(name: [u8], crc: u32, packed: u64, size: u64) -> Vec<u8> {
     local.push_bytes(name)
     if zip64 { push_zip64(mut local, [size, packed]) }
     local
+}
+
+priv fn push_central_record(mut out: Vec<u8>, name: [u8], crc: u32, packed: u64, size: u64, header_at: u64) {
+    let large = [n for n in [size, packed, header_at] if n >= LIMIT32]
+    out.push_u32_le(CENTRAL_SIG)
+    out.push_u16_le(0)
+    out.push_u16_le(if large.is_empty() { 20 } else { 45 })
+    push_common(mut out, crc, packed, size, name)
+    out.push_u16_le(if large.is_empty() { 0 } else { (4 + 8 * large.len()).to_u16() })
+    out.push_bytes(NO_COMMENT_DISK_OR_ATTRIBUTES)
+    out.push_u32_le(clamp32(header_at))
+    out.push_bytes(name)
+    if !large.is_empty() { push_zip64(mut out, large) }
 }
 
 /// What follows the central directory. `crc` is the CRC32 of that directory.
