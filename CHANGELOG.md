@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `bludzip game.7z` makes `game.zip` from a `.7z` file, with the bytes that a zip of the same files gets. It reads stored, LZMA and LZMA2 data, and refuses filters, encryption and other methods by name. It never replaces a zip file that exists.
+- `-7` takes the `.7z` files in folders too.
+- `-r` removes each `.7z` file after a check of every entry in its zip file.
+
 ## 0.1.0 (2027-01-01)
 
 The first release. bludzip rewrites zip files as TorrentZip files, with the same bytes that [trrntzip](https://github.com/0-wiz-0/trrntzip) writes.

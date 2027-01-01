@@ -4,15 +4,19 @@ namespace bludzip
 
 priv const VERSION: str = "bludzip 0.1.0"
 
-priv const USAGE: str = "usage: bludzip [-dfghqsv] [-e[FILE]] [-jN] [-l[DIR]] ZIPFILE|FOLDER..."
+priv const USAGE: str = "usage: bludzip [-7dfghqrsv] [-e[FILE]] [-jN] [-l[DIR]] FILE|FOLDER..."
 
 priv const HELP: str = """
 Turns zip files into TorrentZip files, with the bytes that trrntzip writes. Each
 new file takes the place of the old one. A folder stands for the .zip files in it
 and in its sub-folders.
 
+From game.7z, it makes game.zip next to it, and keeps game.7z. A game.zip that
+exists already stays as it is.
+
 Options:
-  -d      strip the folders from the names in the zip
+  -7      in folders, take the .7z files too
+  -d     strip the folders from the names in the zip
   -eFILE  add the errors to FILE
   -f      convert TorrentZip files again
   -g      do not ask when the error log has errors of an earlier run
@@ -21,6 +25,8 @@ Options:
   -lDIR   write a log of this run in DIR, and add the errors to DIR/error.log.
           -eFILE gives the errors another place, and -e alone turns them off
   -q      do not list the files that are TorrentZip files already
+  -r      remove each .7z file after its zip file was written to the disk, read
+          again and compared with the sizes and CRC32 values in the .7z file
   -s      stay out of sub-folders
   -v      show the version
   --      take everything after this as files and folders
@@ -99,11 +105,13 @@ priv fn parse(args: [str]) -> Request fails { BadUsage } {
         }
         for i in 1..arg.len() {
             match arg.byte(i) | 0x20 {
+                '7' => work.settings.take_7z = true,
                 'd' => work.settings.convert.strip_directories = true,
                 'f' => work.settings.convert.force = true,
                 'g' => work.may_ask = false,
                 'h' | '?' => return .Help,
                 'q' => work.settings.quiet = true,
+                'r' => work.settings.remove_7z = true,
                 's' => work.settings.enter_subfolders = false,
                 'v' => return .Version,
                 'e' => {
@@ -122,7 +130,7 @@ priv fn parse(args: [str]) -> Request fails { BadUsage } {
             }
         }
     }
-    if work.paths.is_empty() { fail BadUsage { why: "no zip file or folder given" } }
+    if work.paths.is_empty() { fail BadUsage { why: "no file or folder given" } }
     .Convert { work }
 }
 

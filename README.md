@@ -48,12 +48,15 @@ On an x86-64 computer, this program needs a CPU with AVX2. Put `BLOOD_CPU=generi
 ```sh
 ./bludzip files.zip             # converts one file in place
 ./bludzip -j4 -llogs folder     # converts every .zip file in folder and its sub-folders, 4 at a time
+./bludzip game.7z               # makes game.zip from game.7z
+./bludzip -7 folder             # converts the .zip files and the .7z files in folder
 ```
 
 `./bludzip -h` lists all options. Those of trrntzip mean the same here, with these differences:
 
 - bludzip writes log files only when you ask for them with `-e` or `-l`, and one log for the whole run.
 - `-jN` is new. It converts N files at the same time.
+- `-7` and `-r` are new. They are for [.7z files](#convert-7z-files).
 - An option that bludzip does not know stops it before it changes a file.
 - The exit status is 1 when a file could not be converted. trrntzip exits with 0.
 
@@ -75,6 +78,30 @@ Links stay as they are:
 - Two names for the same file count as one file.
 
 bludzip refuses some damaged or contradictory files that trrntzip converts, because the new file would lack some of their data. The comment at the top of [zip.blood](zip.blood) lists these cases.
+
+### Convert .7z files
+
+From `game.7z`, bludzip makes `game.zip` next to it. That file has the same bytes as a zip of the same files that bludzip or trrntzip converted. bludzip never changes the `.7z` file, and never replaces a `game.zip` that exists, also not with `-f`. When `game.zip` is already a TorrentZip file with the same names, sizes and CRC32 values, bludzip counts it as done. So you can start a stopped run again. Any other `game.zip` makes bludzip refuse the `.7z` file.
+
+In folders, bludzip takes `.7z` files only with `-7`. When you name a symbolic link to a `.7z` file, the zip file goes next to the link. This way you can convert an archive from a disk that you cannot write to.
+
+With `-r`, bludzip removes each `.7z` file after these steps:
+
+1. It flushes the zip file to the disk, and opens every entry again. The operating system can answer these reads from its memory.
+2. It unpacks every entry, and compares its name, size and CRC32 with the header of the `.7z` file. It does this also when the zip file was there before.
+3. It checks that no other program changed the `.7z` file in the meantime.
+
+When a step fails, the `.7z` file stays. `-r` refuses symbolic links, and archives with bytes that belong to no file. It never removes a `.zip` file. The zip file does not have the times and attributes that a `.7z` file stores, so keep the `.7z` file when you need them.
+
+bludzip reads data that is stored or compressed with LZMA or LZMA2. It refuses the following, and the message names the reason:
+
+- encrypted archives, and every other method, such as PPMd or BZip2
+- filters, such as BCJ2, ARM64 or Delta. 7-Zip adds one by itself when it packs programs, such as `.exe` files.
+- split archives, and installers that have an archive inside
+- symbolic links in the archive, and files without a CRC32
+- a dictionary of more than 1 GiB, or a header of more than 64 MiB
+
+The memory for one archive grows with its dictionary, and not with the size of the files. When the files are in another order than in the zip file, bludzip needs disk space for a second temporary file, which is at most as large as the zip file.
 
 ## Speed
 
@@ -108,7 +135,7 @@ bludzip is done when it writes the same bytes as trrntzip.
 - [x] `bludzip FILE`, which converts one zip file in place
 - [x] Command line with the flags of trrntzip
 - [x] Benchmarks against trrntzip that count only when both programs write the same bytes
-- [ ] Maybe later: read `.7z` files directly
+- [x] `bludzip game.7z`, which makes a TorrentZip file from a `.7z` file without unpacking it to the disk
 
 ## Work on it
 
@@ -128,6 +155,7 @@ shellcheck blood
 - [0-wiz-0/trrntzip](https://github.com/0-wiz-0/trrntzip) is the maintained C version of TorrentZip and the model for bludzip.
 - The TorrentZip Team wrote [the original trrntzip](https://sourceforge.net/projects/trrntzip/) and its later versions. Its source names StatMat, shindakun, Ultrasubmarine, r3nh03k, goosecreature, gordonj, 0-wiz-0 and A.Miller.
 - [zlib](https://zlib.net/), by Jean-loup Gailly and Mark Adler, defines the compressed bytes of every TorrentZip file. Its minizip code reads and writes the zip files in trrntzip.
+- [7-Zip](https://www.7-zip.org/), by Igor Pavlov, defines the `.7z` format.
 
 ## Licence
 

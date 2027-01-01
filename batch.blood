@@ -10,6 +10,10 @@ priv const SIGNAL_POLL_NS: u64 = 100_000_000
 @derive(Copy)
 pub struct Settings {
     pub convert: bludzip.zip.Options = .{}
+    /// Take the .7z files in folders too. A .7z file that is named itself is always taken.
+    pub take_7z: bool = false
+    /// Remove each .7z file when its zip file has all of its files.
+    pub remove_7z: bool = false
     pub enter_subfolders: bool = true
     /// Leave out the files that are TorrentZip files already.
     pub quiet: bool = false
@@ -33,17 +37,24 @@ priv struct Identity {
     changed: std.time.Timestamp
 }
 
+@derive(Copy, Eq)
+priv enum Kind { Zip, SevenZip }
+
+@derive(Eq)
+priv struct Job { path: str, kind: Kind }
+
 priv struct Batch {
-    files: Vec<str> = []
+    jobs: Vec<Job> = []
     seen: Map<Identity, str> = Map.new()
     checked_folders: Set<str> = Set.new()
     refused: u64 = 0
     failed: u64 = 0
 }
 
+/// `how` is the message about the file.
 priv enum Result {
-    Converted,
-    AlreadyTorrentZip,
+    Converted { how: str },
+    AlreadyDone { how: str, has_news: bool },
     Refused { why: str },
     Failed { why: str },
     NotFinished,
@@ -55,7 +66,7 @@ priv struct Finished {
     notes: Vec<str>
 }
 
-/// Converts the zip files at `paths` and in the folders at `paths`. A file that cannot be converted
+/// Converts the files at `paths` and the zip files in the folders at `paths`. A file that cannot be converted
 /// does not stop the others. A signal from `watcher` does, and so does an output that nobody reads
 /// any more: the files in work stay as they were.
 pub fn run(
@@ -74,11 +85,11 @@ pub fn run(
     let stop = std.sync.Atomic.new(false)
     let results = std.sync.Channel.unbounded<Finished>()
     let keep_notes = journal.log.is_some()
-    let files = batch.files.clone()
+    let jobs = batch.jobs.clone()
     scope {
         let work = fork {
-            std.tasks.for_n_unordered(files.len(), settings.workers) { i =>
-                let _ = results.try_send(convert_one(files[i], settings.convert, keep_notes, stop))
+            std.tasks.for_n_unordered(jobs.len(), settings.workers) { i =>
+                let _ = results.try_send(convert_one(jobs[i], settings, keep_notes, stop))
             }
             results.close()
         }
@@ -97,13 +108,13 @@ pub fn run(
                 .Ok(Finished { path, result, notes }) => {
                     for note in notes { journal.note(note) }
                     match result {
-                        .Converted => {
+                        .Converted { how } => {
                             converted += 1
-                            journal.say("$path: converted")
+                            journal.say("$path: $how")
                         },
-                        .AlreadyTorrentZip => {
+                        .AlreadyDone { how, has_news } => {
                             already += 1
-                            if !settings.quiet { journal.say("$path: already a TorrentZip file") }
+                            if has_news || !settings.quiet { journal.say("$path: $how") }
                         },
                         .Refused { why } => batch.refuse(why, mut journal),
                         .Failed { why } => batch.fail_with(why, mut journal),
@@ -135,15 +146,25 @@ priv fn name_of(s: std.sys.Signal) -> str {
 }
 
 priv fn convert_one(
-    path: str, options: bludzip.zip.Options, keep_notes: bool, stop: std.sync.Atomic<bool>,
+    job: Job, settings: Settings, keep_notes: bool, stop: std.sync.Atomic<bool>,
 ) -> Finished needs { bludzip.Owners, std.sys.Fs } {
+    let path = job.path
     let notes: Vec<str> = []
     if stop.load(.Acquire) { return Finished { path: path.clone(), result: .NotFinished, notes } }
-    let result: Result = try {
-        let outcome = bludzip.zip.convert(path, options, { event => if keep_notes { describe(path, event, mut notes) } }, || stop.load(.Acquire))?
-        match outcome {
-            .AlreadyTorrentZip => .AlreadyTorrentZip,
-            .Rewritten { .. } => .Converted,
+    let result = match job.kind {
+        .Zip => convert_zip(path, settings, { event => if keep_notes { describe(path, event, mut notes) } }, || stop.load(.Acquire)),
+        .SevenZip => convert_7z(path, settings, { event => if keep_notes { describe(path, event, mut notes) } }, || stop.load(.Acquire)),
+    }
+    Finished { path: path.clone(), result, notes }
+}
+
+priv fn convert_zip(
+    path: str, settings: Settings, report: |bludzip.zip.Event| -> () from { report }, stopped: || -> bool from { stopped },
+) -> Result needs { bludzip.Owners, std.sys.Fs } {
+    try {
+        match bludzip.zip.convert(path, settings.convert, report, stopped)? {
+            .AlreadyTorrentZip => .AlreadyDone { how: "already a TorrentZip file", has_news: false },
+            .Rewritten { .. } => .Converted { how: "converted" },
         }
     } catch {
         std.sys.IoError { kind, path: at } => .Failed { why: explain(path, std.sys.IoError { kind, path: at }) },
@@ -153,7 +174,27 @@ priv fn convert_one(
             if e is .Changed | .ChangedAgain { .. } { .Failed { why } } else { .Refused { why } }
         },
     }
-    Finished { path: path.clone(), result, notes }
+}
+
+priv fn convert_7z(
+    path: str, settings: Settings, report: |bludzip.zip.Event| -> () from { report }, stopped: || -> bool from { stopped },
+) -> Result needs { bludzip.Owners, std.sys.Fs } {
+    let options = bludzip.sevenzip.Options { strip_directories: settings.convert.strip_directories, remove: settings.remove_7z }
+    let zip = bludzip.sevenzip.zip_path(path)
+    let and_removed = if settings.remove_7z { ", and removed" } else { "" }
+    try {
+        match bludzip.sevenzip.convert(path, options, report, stopped)? {
+            .AlreadyConverted => .AlreadyDone { how: "already converted to $zip$and_removed", has_news: settings.remove_7z },
+            .Converted => .Converted { how: "converted to $zip$and_removed" },
+        }
+    } catch {
+        std.sys.IoError { kind, path: at } => .Failed { why: explain(path, std.sys.IoError { kind, path: at }) },
+        bludzip.sevenzip.Error.Stopped => .NotFinished,
+        e => {
+            let why = "$path: $e"
+            if e is .Changed | .BadZip { .. } { .Failed { why } } else { .Refused { why } }
+        },
+    }
 }
 
 priv fn describe(path: str, event: bludzip.zip.Event, mut notes: Vec<str>) {
@@ -198,14 +239,20 @@ priv fn Batch.add_argument(
                 // The file can be readable in a folder that is not.
                 b.report_leftovers(folder, std.sys.Fs.list(folder) ?? [], mut journal)
             }
-            b.add_file(path, stat, mut journal)
+            if bludzip.sevenzip.is_part_name(path) {
+                b.refuse("$path: one part of a split 7z file. Join the parts first", mut journal)
+            } else {
+                b.add_file(path, if bludzip.sevenzip.is_name(path) { .SevenZip } else { .Zip }, stat, mut journal)
+            }
         },
         _ => b.refuse("$path: not a regular file", mut journal),
     }
     .Some(stat.kind)
 }
 
-priv fn Batch.add_file(mut b: Batch, path: str, stat: std.sys.Stat, mut journal: Journal) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn Batch.add_file(
+    mut b: Batch, path: str, kind: Kind, stat: std.sys.Stat, mut journal: Journal,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if stat.file_id() is .Some(id) {
         let identity = Identity { id, size: stat.len, modified: stat.modified, changed: stat.changed }
         if b.seen.lookup(identity) is .Some(first) {
@@ -214,10 +261,10 @@ priv fn Batch.add_file(mut b: Batch, path: str, stat: std.sys.Stat, mut journal:
         }
         b.seen.insert(identity, path.clone())
     }
-    b.files.push(path.clone())
+    b.jobs.push(Job { path: path.clone(), kind })
 }
 
-/// Adds the zip files in a folder, in the order of trrntzip. Like trrntzip, it follows no links here.
+/// Adds the files in a folder, in the order of trrntzip. Like trrntzip, it follows no links here.
 priv fn Batch.add_folder(
     mut b: Batch, folder: str, settings: Settings, mut journal: Journal,
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
@@ -230,19 +277,20 @@ priv fn Batch.add_folder(
     b.report_leftovers(folder, listing.entries, mut journal)
     for raw in listing.invalid {
         let name = std.text.from_utf8_lossy(raw)
-        if is_zip_name(name) { b.fail_with("${std.path.join(folder, name)}: the file name is not valid UTF-8", mut journal) }
+        if kind_in_folder(name, settings).is_some() { b.fail_with("${std.path.join(folder, name)}: the file name is not valid UTF-8", mut journal) }
     }
     listing.entries.sort_by { x, y => bludzip.zip.compare(x.name, y.name) }
     for entry in listing.entries {
         let path = std.path.join(folder, entry.name)
+        let kind = kind_in_folder(entry.name, settings)
         match entry.kind {
             .Dir => if settings.enter_subfolders { b.add_folder(path, settings, mut journal) },
-            .Symlink => if is_zip_name(entry.name) || (settings.enter_subfolders && leads_to_folder(path)) {
+            .Symlink => if kind.is_some() || (settings.enter_subfolders && leads_to_folder(path)) {
                 journal.say("$path: skipped, because it is a symbolic link")
             },
-            .File => if is_zip_name(entry.name) {
+            .File => if kind is .Some(k) {
                 match try std.sys.Fs.stat(path) {
-                    .Ok(stat) => b.add_file(path, stat, mut journal),
+                    .Ok(stat) => b.add_file(path, k, stat, mut journal),
                     .Err(e) => b.fail_with(explain(path, e), mut journal),
                 }
             },
@@ -258,7 +306,11 @@ priv fn leads_to_folder(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn is_zip_name(name: str) -> bool { std.text.ascii_lower_str(name).ends_with(".zip") }
+/// `.None` for a file that a run over its folder leaves alone.
+priv fn kind_in_folder(name: str, settings: Settings) -> Option<Kind> {
+    if std.text.ascii_lower_str(name).ends_with(".zip") { return .Some(.Zip) }
+    if settings.take_7z && bludzip.sevenzip.is_name(name) { .Some(.SevenZip) } else { .None }
+}
 
 priv fn Batch.report_leftovers(
     mut b: Batch, folder: str, entries: [std.sys.DirEntry], mut journal: Journal,

@@ -1,0 +1,564 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+namespace bludzip.sevenzip
+
+priv struct Run {
+    outcome: Option<Outcome>
+    error: str
+    log: str
+    zip: Vec<u8>
+}
+
+/// Converts `input` and checks which files are there after it.
+priv fn converted(input: [u8], options: Options = Options {}) -> Run fails { std.sys.IoError } {
+    provide { bludzip.Owners.InMemory, std.sys.MemFs } {
+        std.sys.Fs.write("in.7z", input.to_vec())?
+        let log = ""
+        let error = ""
+        let outcome: Option<Outcome> = try {
+            .Some(convert("in.7z", options, { event =>
+                match event {
+                    .Started | .Added => {},
+                    .Dropped { name } => log.push("-${std.text.from_utf8_lossy(name)} "),
+                    .Adding { name, .. } => log.push("+${std.text.from_utf8_lossy(name)} "),
+                }
+            }, || false)?)
+        } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            e => { error = describe(e); .None },
+        }
+        let keeps = outcome.is_none() || !options.remove
+        assert std.sys.Fs.exists("in.7z")? == keeps
+        if keeps { assert std.sys.Fs.read("in.7z")? == input.to_vec() }
+        let zip: Vec<u8> = if outcome.is_some() { std.sys.Fs.read("in.zip")? } else { [] }
+        assert std.sys.Fs.list(".")?.len() == (if keeps { 1u64 } else { 0 }) + if outcome.is_some() { 1 } else { 0 }
+        Run { outcome, error, log, zip }
+    }
+}
+
+priv fn describe(e: Error) -> str { "$e" }
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("fixtures/7z/$name")? }
+
+priv struct Item {
+    name: str
+    data: Vec<u8> = []
+    is_directory: bool = false
+    attributes: Option<u32> = .None
+    is_anti: bool = false
+    has_crc: bool = true
+}
+
+priv fn item(name: str, data: str) -> Item { Item { name: name.clone(), data: std.bytes.of_str(data) } }
+priv fn directory(name: str) -> Item { Item { name: name.clone(), is_directory: true } }
+
+priv fn push_number(mut out: Vec<u8>, n: u64) {
+    if n < 0x80 {
+        out.push(n.to_u8())
+    } else {
+        out.push(0xff)
+        out.push_u64_le(n)
+    }
+}
+
+priv fn push_bits(mut out: Vec<u8>, bits: [bool]) {
+    for i in 0..(bits.len() + 7) / 8 {
+        let packed = 0u8
+        for k in 0..8u64 { if 8 * i + k < bits.len() && bits[8 * i + k] { packed |= 0x80u8 >> k.to_u8() } }
+        out.push(packed)
+    }
+}
+
+priv fn push_property(mut out: Vec<u8>, id: u64, body: [u8]) {
+    push_number(mut out, id)
+    push_number(mut out, body.len())
+    out.push_bytes(body)
+}
+
+priv fn utf16(name: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for unit in std.sys.utf8_to_utf16_nul(name) { out.push_u16_le(unit) }
+    out
+}
+
+/// The parts of an archive that go into [[sealed]].
+priv struct Parts { packed: Vec<u8>, header: Vec<u8> }
+
+priv const COPY_CODER: [u8; 2] = [1, 0]
+
+/// Stores all data in one folder, in the order of the items.
+priv fn parts_of(items: [Item], coders: [u8] = COPY_CODER) -> Parts {
+    let packed: Vec<u8> = []
+    for it in items { packed.push_bytes(it.data) }
+    let with_data = [i for i in 0..items.len() if !items[i].data.is_empty()]
+    let header: Vec<u8> = [HEADER.to_u8()]
+    if !with_data.is_empty() {
+        header.push_bytes([MAIN_STREAMS.to_u8(), PACK_INFO.to_u8(), 0, 1, SIZE.to_u8()])
+        push_number(mut header, packed.len())
+        header.push_bytes([END.to_u8(), UNPACK_INFO.to_u8(), FOLDER.to_u8(), 1, 0])
+        header.push_bytes(coders)
+        header.push(UNPACK_SIZE.to_u8())
+        push_number(mut header, packed.len())
+        header.push_bytes([END.to_u8(), SUBSTREAMS_INFO.to_u8(), SUBSTREAM_COUNT.to_u8()])
+        push_number(mut header, with_data.len())
+        header.push(SIZE.to_u8())
+        for k in 1..with_data.len() { push_number(mut header, items[with_data[k - 1]].data.len()) }
+        header.push_bytes([CRC.to_u8(), 0])
+        push_bits(mut header, [items[i].has_crc for i in with_data])
+        for i in with_data { if items[i].has_crc { header.push_u32_le(std.hash.crc32(items[i].data)) } }
+        header.push_bytes([END.to_u8(), END.to_u8()])
+    }
+    header.push(FILES.to_u8())
+    push_number(mut header, items.len())
+    push_files(mut header, items)
+    header.push(END.to_u8())
+    Parts { packed, header }
+}
+
+priv fn push_files(mut header: Vec<u8>, items: [Item]) {
+    let body: Vec<u8> = []
+    push_bits(mut body, [it.data.is_empty() for it in items])
+    push_property(mut header, EMPTY_STREAM, body)
+    body.clear()
+    push_bits(mut body, [!it.is_directory for it in items if it.data.is_empty()])
+    push_property(mut header, EMPTY_FILE, body)
+    if (items.any { it => it.is_anti }) {
+        body.clear()
+        push_bits(mut body, [it.is_anti for it in items if it.data.is_empty()])
+        push_property(mut header, ANTI, body)
+    }
+    body.clear()
+    body.push(0)
+    for it in items { body.push_bytes(utf16(it.name)) }
+    push_property(mut header, NAMES, body)
+    if (items.any { it => it.attributes.is_some() }) {
+        body.clear()
+        body.push(0)
+        push_bits(mut body, [it.attributes.is_some() for it in items])
+        body.push(0)
+        for it in items { if it.attributes is .Some(a) { body.push_u32_le(a) } }
+        push_property(mut header, ATTRIBUTES, body)
+    }
+    header.push(END.to_u8())
+}
+
+/// Puts the start header with the right CRC32 values in front.
+priv fn sealed(parts: Parts) -> Vec<u8> {
+    let start: Vec<u8> = []
+    start.push_u64_le(parts.packed.len())
+    start.push_u64_le(parts.header.len())
+    start.push_u32_le(std.hash.crc32(parts.header))
+    let out = SIGNATURE.to_vec()
+    out.push_bytes([0, 4])
+    out.push_u32_le(std.hash.crc32(start))
+    out.push_bytes(start)
+    out.push_bytes(parts.packed)
+    out.push_bytes(parts.header)
+    out
+}
+
+/// Moves the header into a stored stream, and describes that stream in a new header.
+priv fn with_packed_header(parts: Parts) -> Parts {
+    let packed = parts.packed.clone()
+    packed.push_bytes(parts.header)
+    let header: Vec<u8> = [PACKED_HEADER.to_u8(), PACK_INFO.to_u8()]
+    push_number(mut header, parts.packed.len())
+    header.push_bytes([1, SIZE.to_u8()])
+    push_number(mut header, parts.header.len())
+    header.push_bytes([END.to_u8(), UNPACK_INFO.to_u8(), FOLDER.to_u8(), 1, 0])
+    header.push_bytes(COPY_CODER)
+    header.push(UNPACK_SIZE.to_u8())
+    push_number(mut header, parts.header.len())
+    header.push_bytes([CRC.to_u8(), 1])
+    header.push_u32_le(std.hash.crc32(parts.header))
+    header.push_bytes([END.to_u8(), END.to_u8()])
+    Parts { packed, header }
+}
+
+/// What the zip code makes of a zip file with the same files.
+priv fn expected(items: [Item], strip_directories: bool = false) -> Vec<u8> fails { bludzip.zip.Error, bludzip.zip.Fault, std.sys.IoError } {
+    provide { bludzip.Owners.InMemory, std.sys.MemFs } {
+        let file = std.sys.Fs.open("in.zip", .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        let writer = bludzip.zip.Writer.new(file)
+        for it in items {
+            let name = std.bytes.of_str(it.name)
+            if it.is_directory { name.push('/') }
+            writer.start(name, it.data.len())
+            writer.write(std.compress.deflate.deflate(it.data))?
+            writer.finish_entry(std.hash.crc32(it.data), it.data.len())?
+        }
+        let _ = writer.finish()?
+        let _ = bludzip.zip.convert("in.zip", .{ strip_directories, force: true }, { _ => }, || false)?
+        std.sys.Fs.read("in.zip")?
+    }
+}
+
+test "writes the bytes that trrntzip writes for a zip of the same files" {
+    provide { std.sys.Host } {
+        let want = fixture("files.tzip")?
+        for name in ["stored.7z", "lzma.7z", "lzma2.7z", "folders.7z", "no-attributes.7z"] {
+            let got = converted(fixture(name)?)?
+            assert "$name: ${got.error}" == "$name: "
+            assert got.outcome == .Some(.Converted)
+            assert got.log == "-sub/ +a.dat +B.md +empty dir/ +numbers.txt +sub/nothing +sub/Sevens.txt +zero.bin +\u{1d11e} \u{e9}.txt "
+            assert got.zip == want
+        }
+    }
+}
+
+priv fn mixed() -> Vec<Item> { [
+    directory("z"), item("z/last", "in the zip"), item("B", "second"), directory("empty"), item("a", "first"), item("nothing", ""),
+    Item { attributes: .Some(0x81a4_8020), ..item("\u{1f600}/\u{fc}.txt", "a name with a surrogate pair") }, item("z/Middle", "third"),
+] }
+
+test "orders the entries as the zip code does, for any order in the archive" {
+    let items = mixed()
+    let want = expected(items)?
+    let rng = std.rand.seeded(7)
+    for _ in 0..50 {
+        let got = converted(sealed(parts_of(items)))?
+        assert got.error == ""
+        assert got.zip == want
+        rng.shuffle(mut items)
+    }
+}
+
+test "strips directories on request" {
+    let got = converted(sealed(parts_of(mixed())), strip_directories: true)?
+    assert got.log == "-empty/ -z/ +a +B +last +Middle +nothing +\u{fc}.txt "
+    assert got.zip == expected(mixed(), true)?
+}
+
+test "converts data of every size around the chunk, and data that waits for its turn" {
+    for len in [1u64, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK + 5] {
+        let data: Vec<u8> = [(i * i % 251).to_u8() for i in 0..len]
+        for names in [["a", "b", "c"], ["c", "b", "a"], ["b", "c", "a"]] {
+            let items = [Item { name: name.clone(), data: data.clone() } for name in names]
+            assert converted(sealed(parts_of(items)))?.zip == expected(items)?
+        }
+    }
+}
+
+test "converts an archive without files" {
+    let empty: Vec<Item> = []
+    let want = expected(empty)?
+    assert converted(sealed(parts_of(empty)))?.zip == want
+    assert converted(sealed(Parts { packed: [], header: [] }))?.zip == want
+}
+
+test "converts more than 65,535 files, but not exactly that many" {
+    let items = [item("$i", "") for i in 0..65_536u64]
+    assert converted(sealed(parts_of(items)))?.zip == expected(items)?
+    let _ = items.pop()?
+    assert converted(sealed(parts_of(items)))?.error == "trrntzip cannot read a zip file with exactly 65,535 entries"
+}
+
+test "reads a header that is packed up to four times" {
+    let parts = parts_of(mixed())
+    let want = expected(mixed())?
+    for _ in 0..4 {
+        parts = with_packed_header(parts)
+        assert converted(sealed(parts))?.zip == want
+    }
+    assert converted(sealed(with_packed_header(parts)))?.error == "it has a header that is packed more than 4 times, which bludzip does not support"
+}
+
+priv fn refusal(items: [Item]) -> str fails { std.sys.IoError } {
+    let got = converted(sealed(parts_of(items)))?
+    assert got.outcome.is_none()
+    got.error
+}
+
+test "refuses the files that a zip file cannot hold, and names them" {
+    let link = Item { attributes: .Some(0xa1ed_8020), ..item("link", "target") }
+    let windows_link = Item { attributes: .Some(0x420), ..item("link", "target") }
+    let pipe = Item { attributes: .Some(0x11a4_8020), ..item("pipe", "") }
+    let long = "x".repeat(1023)
+    assert refusal([link])? == "\"link\": it is a symbolic link"
+    assert refusal([windows_link])? == "\"link\": it is a symbolic link"
+    assert refusal([pipe])? == "\"pipe\": it is a device, a pipe or a socket"
+    assert refusal([item("a", "x"), Item { is_anti: true, ..item("gone", "") }])? == "\"gone\": it is an anti-item, which tells 7-Zip to delete a file"
+    assert refusal([Item { has_crc: false, ..item("a", "x") }])? == "\"a\": the archive has no CRC32 for it"
+    assert refusal([item("a", "x"), item("b", "y"), item("a", "z")])? == "\"a\": the archive has more than one entry with this name"
+    assert refusal([directory("a"), directory("a")])? == "\"a/\": the archive has more than one entry with this name"
+    assert refusal([item("a/", "x")])? == "\"a/\": it is a file, but its name ends with a slash"
+    for name in ["", "${long}x"] { assert refusal([item(name, "x")])? == "a file name is empty, too long or not valid UTF-16" }
+    assert refusal([directory(long)])? == "a file name is empty, too long or not valid UTF-16"
+    assert converted(sealed(parts_of([item(long, "x")])))?.error == ""
+}
+
+test "refuses a name with half of a surrogate pair" {
+    for half in [b"\x3d\xd8", b"\x00\xde"] {
+        let parts = parts_of([item("ab", "x")])
+        let at = std.bytes.rfind(parts.header, b"a\x00b\x00").unwrap_or(0)
+        parts.header[at] = half[0]
+        parts.header[at + 1] = half[1]
+        assert converted(sealed(parts))?.error == "a file name is empty, too long or not valid UTF-16"
+    }
+}
+
+test "refuses what it cannot unpack, and names it" {
+    provide { std.sys.Host } {
+        let cases = [
+            ("arm64.7z", "it has the filter ARM64, which bludzip does not support"),
+            ("bcj2.7z", "it has the filter BCJ2, which bludzip does not support"),
+            ("ppmd.7z", "it has the method PPMd, which bludzip does not support"),
+            ("encrypted.7z", "it has encryption, which bludzip does not support"),
+            ("encrypted-header.7z", "it has encryption, which bludzip does not support"),
+            ("link.7z", "\"link\": it is a symbolic link"),
+        ]
+        for (name, error) in cases {
+            let input = fixture(name)?
+            assert converted(input)?.error == error
+            assert converted(input, remove: true)?.error == error
+        }
+    }
+    let coders: [([u8], str)] = [
+        ([1, 0x21, 3, 1, 0], "the filter Delta"),
+        ([1, 4, 3, 3, 1, 3], "the filter BCJ"),
+        ([1, 1, 0x0b], "the filter RISCV"),
+        ([1, 3, 4, 1, 8], "the method Deflate"),
+        ([1, 3, 4, 1, 9], "the method Deflate64"),
+        ([1, 3, 4, 2, 2], "the method BZip2"),
+        ([1, 4, 4, 0xf7, 0x11, 1], "the method Zstandard"),
+        ([1, 2, 0x12, 0x34], "the method 00001234"),
+        ([2, 0, 0x21, 0x21, 1, 0, 1, 0], "data that is compressed more than once"),
+        ([1, 0x21, 0x21, 1, 37], "a dictionary of more than 1 GiB"),
+        ([1, 0x21, 0x21, 1, 40], "a dictionary of more than 1 GiB"),
+        ([1, 0x23, 3, 1, 1, 5, 0x5d, 1, 0, 0, 0x40], "a dictionary of more than 1 GiB"),
+    ]
+    for (coder, what) in coders {
+        assert converted(sealed(parts_of([item("a", "x")], coder)))?.error == "it has $what, which bludzip does not support"
+    }
+}
+
+test "refuses a file that is no archive, or only the start of one" {
+    let whole = sealed(parts_of(mixed()))
+    let installer = b"MZ".to_vec()
+    installer.push_bytes(whole)
+    for input in [Vec.filled(0, 0u8), b"7z".to_vec(), Vec.filled(100, 0u8), installer] { assert converted(input)?.error == "not a 7z file" }
+    let part = converted(whole[..whole.len() - 1])?
+    assert part.error == "its end is missing. It was cut off, or it is the first part of a split archive"
+    for (name, is_part) in [("a.7z.001", true), ("a.7Z.12", true), ("a.7z", false), ("a.7z.", false), ("7z.001", false), ("001", false)] {
+        assert is_part_name(name) == is_part
+    }
+}
+
+/// Does something to the files at the moment when the zip file is complete.
+priv layer OtherProgram: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        for (from_name, to) in [("newer-archive", "in.7z"), ("other-zip", "in.zip")] {
+            if std.sys.Fs.exists(from_name)? { std.sys.Fs.rename(from_name, to)? }
+        }
+    }
+    ..
+}
+
+priv layer NoHardLinks: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(from_path: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, from_path.display_safe()) }
+    ..
+}
+
+/// A disk that gives back other bytes than it got.
+priv layer BadDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let damaged = bytes.to_vec()
+        // The data of the first entry.
+        if at == 31 && damaged.len() > 3 { damaged[2] = damaged[2] ^ 1 }
+        std.sys.Fs.write_at(fd, at, damaged)?
+    }
+    ..
+}
+
+priv fn message_of_convert(options: Options = .{}) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        provide { bludzip.Owners.InMemory } { "${convert("in.7z", options, { _ => }, || false)?}" }
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        e => describe(e),
+    }
+}
+
+priv fn names() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [e.name.clone() for e in std.sys.Fs.list(".")?]
+    names.sort()
+    names
+}
+
+priv const CONVERTED: str = "Outcome.Converted"
+priv const ALREADY: str = "Outcome.AlreadyConverted"
+priv const OTHER: str = "in.zip exists already and is not a TorrentZip file with the same files"
+
+test "takes a zip file that is right already, and never replaces another one" {
+    let input = sealed(parts_of(mixed()))
+    let right = expected(mixed())?
+    let other_items = mixed()
+    other_items[1].data[0] = 'I'
+    let same_data_but_not_sealed = right.clone()
+    same_data_but_not_sealed[right.len() - 1] = same_data_but_not_sealed[right.len() - 1] ^ 1
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("in.7z", input)?
+        std.sys.Fs.write("in.zip", right)?
+        assert message_of_convert()? == ALREADY
+        assert message_of_convert(strip_directories: true)? == OTHER
+        for other in [expected(other_items)?, expected([])?, same_data_but_not_sealed, b"no zip file".to_vec(), []] {
+            std.sys.Fs.write("in.zip", other)?
+            for remove in [false, true] { assert message_of_convert(remove: remove)? == OTHER }
+            assert std.sys.Fs.read("in.zip")? == other
+        }
+        std.sys.Fs.remove("in.zip")?
+        std.sys.Fs.symlink("nowhere", "in.zip")?
+        assert message_of_convert()? == OTHER
+        assert names()? == ["in.7z", "in.zip"].to_vec()
+        std.sys.Fs.remove("in.zip")?
+        std.sys.Fs.make_dir_all("in.zip")?
+        assert message_of_convert()? == OTHER
+        assert std.sys.Fs.read("in.7z")? == input
+    }
+}
+
+test "keeps a zip file that another program makes during the conversion" {
+    let input = sealed(parts_of(mixed()))
+    let right = expected(mixed())?
+    for (other, message) in [(b"of the other program".to_vec(), OTHER), (right.clone(), ALREADY)] {
+        for has_links in [true, false] {
+            provide { std.sys.MemFs } {
+                std.sys.Fs.write("in.7z", input)?
+                std.sys.Fs.write("other-zip", other)?
+                let got = ""
+                if has_links {
+                    provide { OtherProgram } { got = message_of_convert()? }
+                } else {
+                    provide { NoHardLinks } { provide { OtherProgram } { got = message_of_convert()? } }
+                }
+                assert got == message
+                assert std.sys.Fs.read("in.zip")? == other
+                assert names()? == ["in.7z", "in.zip"].to_vec()
+            }
+        }
+    }
+}
+
+test "converts on a file system without hard links" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("in.7z", sealed(parts_of(mixed())))?
+        provide { NoHardLinks } { assert message_of_convert()? == CONVERTED }
+        assert std.sys.Fs.read("in.zip")? == expected(mixed())?
+        assert names()? == ["in.7z", "in.zip"].to_vec()
+    }
+}
+
+test "leaves no zip file of an archive that another program changes" {
+    for remove in [false, true] {
+        provide { std.sys.MemFs } {
+            let newer = sealed(parts_of([item("a", "newer")]))
+            std.sys.Fs.write("in.7z", sealed(parts_of(mixed())))?
+            std.sys.Fs.write("newer-archive", newer)?
+            provide { OtherProgram } { assert message_of_convert(remove: remove)? == "another program changed it during the conversion" }
+            assert names()? == ["in.7z"].to_vec()
+            assert std.sys.Fs.read("in.7z")? == newer
+        }
+    }
+}
+
+test "can stop at every chunk, and then leaves no new file" {
+    let data: Vec<u8> = [(i * i % 251).to_u8() for i in 0..2 * CHUNK]
+    let input = sealed(parts_of([Item { name: "b", data: data.clone() }, Item { name: "a", data: data.clone() }]))
+    for remove in [false, true] {
+        provide { bludzip.Owners.InMemory, std.sys.MemFs } {
+            let stops = 0u64
+            loop {
+                std.sys.Fs.write("in.7z", input)?
+                let asked = 0u64
+                let stopped = try {
+                    let _ = convert("in.7z", .{ remove }, { _ => }, || { asked += 1; asked > stops })?
+                    false
+                } catch {
+                    Error.Stopped => true,
+                    e => fail e,
+                }
+                if !stopped { break }
+                assert names()? == ["in.7z"].to_vec()
+                stops += 1
+            }
+            assert names()? == (if remove { ["in.zip"].to_vec() } else { ["in.7z", "in.zip"].to_vec() })
+            assert stops >= 6
+        }
+    }
+}
+
+test "removes the archive after a check of every entry" {
+    let input = sealed(parts_of(mixed()))
+    let want = expected(mixed())?
+    assert converted(input, remove: true)?.zip == want
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("in.7z", input)?
+        std.sys.Fs.write("in.zip", want)?
+        assert message_of_convert(remove: true)? == ALREADY
+        assert names()? == ["in.zip"].to_vec()
+
+        // The central directory of this zip file is right, but its data is not.
+        std.sys.Fs.write("in.7z", input)?
+        let damaged = want.clone()
+        damaged[33] = damaged[33] ^ 1
+        std.sys.Fs.write("in.zip", damaged)?
+        assert message_of_convert(remove: true)? == "the check of in.zip failed, so the .7z file stays"
+        assert names()? == ["in.7z", "in.zip"].to_vec()
+
+        std.sys.Fs.remove("in.zip")?
+        provide { BadDisk } { assert message_of_convert(remove: true)? == "the check of in.zip failed, so the .7z file stays" }
+        assert names()? == ["in.7z"].to_vec()
+        assert std.sys.Fs.read("in.7z")? == input
+    }
+}
+
+test "does not remove an archive with bytes that belong to nothing" {
+    let parts = parts_of(mixed())
+    let appended = sealed(parts)
+    appended.push(0)
+    let before_header = Parts { packed: parts.packed.clone(), header: parts.header.clone() }
+    before_header.packed.push(0)
+    for input in [appended, sealed(before_header)] {
+        assert converted(input)?.zip == expected(mixed())?
+        assert converted(input, remove: true)?.error == "it has bytes that belong to no file, so -r does not remove it"
+    }
+    assert converted(sealed(with_packed_header(parts)), remove: true)?.error == ""
+}
+
+test "puts the zip file next to a symbolic link, and does not remove the link" {
+    let input = sealed(parts_of(mixed()))
+    provide { bludzip.Owners.InMemory, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("links")?
+        std.sys.Fs.make_dir_all("real")?
+        std.sys.Fs.write("real/other.7z", input)?
+        std.sys.Fs.symlink("../real/other.7z", "links/game.7Z")?
+        let refused = try { let _ = convert("links/game.7Z", .{ remove: true }, { _ => }, || false)?; false } catch {
+            Error.IsLink => true,
+            e => fail e,
+        }
+        assert refused && std.sys.Fs.list("links")?.len() == 1
+        assert convert("links/game.7Z", .{}, { _ => }, || false)? == .Converted
+        assert std.sys.Fs.read("links/game.zip")? == expected(mixed())?
+        assert std.sys.Fs.list("links")?.len() == 2 && std.sys.Fs.list("real")?.len() == 1
+    }
+}
+
+test "gives the zip file the permissions of the archive, also when nobody may write to it" {
+    provide { std.sys.Host, bludzip.OwnerCalls, bludzip.Owners.Live } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        for (name, mode) in [("open", 0x1b6u32), ("closed", 0x120u32)] {
+            let path = dir.join("$name.7z")?
+            std.sys.Fs.write(path, sealed(parts_of(mixed())))?
+            let file = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move file)
+            std.sys.set_file_mode(file, mode)?
+            assert convert(path, .{ remove: true }, { _ => }, || false)? == .Converted
+            assert std.sys.Fs.stat(dir.join("$name.zip")?)?.mode.to_u32() & 0xfff == mode
+            assert std.sys.Fs.read(dir.join("$name.zip")?)? == expected(mixed())?
+        }
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+    }
+}
