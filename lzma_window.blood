@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+namespace bludzip.lzma
+
+priv const MAX_MATCH: u64 = 273
+priv const MIN_DICTIONARY: u64 = 4_096
+
+/// A match is copied in steps of this size, so the last step can write up to 15 bytes too many.
+priv const COPY_STEP: u64 = 16
+
+/// Room after the end of the ring. A match that starts before the end goes on here, so its
+/// destination never wraps.
+priv const OVERHANG: u64 = MAX_MATCH + 2 * COPY_STEP
+
+/// The first allocation is at most this large.
+priv const FIRST_END: u64 = 65_536
+
+/// The last bytes of the output, in a ring.
+pub struct Window {
+    priv bytes: Vec<u8>
+    /// The size of the whole ring. It holds the dictionary and what the last step of a copy can
+    /// write over.
+    priv size: u64
+    /// The ring is allocated up to `size >> halvings`, and grows when the output gets there.
+    priv halvings: u64
+    priv dictionary: u64
+    /// Where the next byte goes.
+    priv at: u64 = 0
+    /// Bytes since the last reset of the dictionary. A match cannot reach further back.
+    priv position: u64 = 0
+    /// The bytes from here to `at` still have to go to the caller.
+    priv delivered: u64 = 0
+}
+
+pub fn Window.new(dictionary: u64, output: u64) -> Window {
+    let reach = std.num.max(dictionary, MIN_DICTIONARY)
+    let size = std.num.min(reach, output) + COPY_STEP
+    let halvings: u64 = 0
+    while size >> halvings > FIRST_END { halvings += 1 }
+    Window { bytes: Vec.filled((size >> halvings) + OVERHANG, 0), size, halvings, dictionary: reach }
+}
+
+pub fn Window.reset(mut w: Window) { w.position = 0 }
+
+/// Appends bytes to `out` until it has `full` bytes. Returns whether all went out.
+pub fn Window.deliver(mut w: Window, full: u64, mut out: Vec<u8>) -> bool {
+    let to = w.delivered + std.num.min(w.at - w.delivered, full - out.len())
+    out.push_bytes(w.bytes[w.delivered..to])
+    w.delivered = to
+    to == w.at
+}
+
+/// Makes room for at least one byte and returns where the output can go up to. Every byte must be
+/// delivered.
+pub fn Window.make_room(mut w: Window) -> u64 {
+    let end = w.size >> w.halvings
+    if w.at < end { return end }
+    if w.halvings > 0 {
+        w.halvings -= 1
+        end = w.size >> w.halvings
+        w.bytes.resize_u8(end + OVERHANG, 0)
+    } else {
+        w.at -= end
+        w.bytes.copy_within(0, end, w.at)
+        w.delivered = w.at
+    }
+    end
+}
+
+/// Adds bytes that are not compressed. The caller has asked for the room.
+pub fn Window.append(mut w: Window, bytes: [u8]) {
+    w.bytes.copy_from_slice(w.at, bytes, 0, bytes.len())
+    w.at += bytes.len()
+    w.position += bytes.len()
+}
+
+pub fn Window.previous_byte(w: Window) -> u8 {
+    if w.position == 0 { return 0 }
+    w.bytes[source(w.at, 1, w.size)]
+}
+
+/// The place in the ring `distance` bytes before `at`.
+@inline(always)
+@overflow(wrap)
+priv fn source(at: u64, distance: u64, size: u64) -> u64 { if distance <= at { at - distance } else { at + size - distance } }
+
+/// For each distance below 8, the word that repeats that many low bytes, and the largest multiple of
+/// the distance in a word.
+priv const REPEAT: [u64; 8] = [
+    0, 0x0101_0101_0101_0101, 0x0001_0001_0001_0001, 0x0001_0000_0100_0001, 0x0000_0001_0000_0001, 0x0000_0100_0000_0001, 0x0001_0000_0000_0001, 0x0100_0000_0000_0001,
+]
+priv const REPEAT_STEP: [u64; 8] = [8, 8, 8, 6, 8, 5, 6, 7]
+
+@inline(always)
+@overflow(wrap)
+priv fn copy_match(mut bytes: [u8], at: u64, from: u64, distance: u64, length: u64, size: u64) {
+    if from + length > size && from > at {
+        copy_around_end(mut bytes, at, from, length, size)
+        return
+    }
+    let end = at + length
+    if distance >= COPY_STEP {
+        let (to, next) = (at, from)
+        while true {
+            std.simd.u8x16.load(bytes, next).store(mut bytes, to)
+            to += COPY_STEP
+            next += COPY_STEP
+            if to >= end { break }
+        }
+    } else {
+        repeat_bytes(mut bytes, at, from, distance, end)
+    }
+}
+
+@overflow(wrap)
+priv fn repeat_bytes(mut bytes: [u8], at: u64, from: u64, distance: u64, end: u64) {
+    let to = at
+    if distance >= 8 {
+        while to < end {
+            std.bytes.store_u64_le_slice(mut bytes, to, std.bytes.load_u64_le(bytes, from + (to - at)))
+            to += 8
+        }
+        return
+    }
+    let word = (std.bytes.load_u64_le(bytes, from) & ((1 << (distance << 3)) - 1)) * REPEAT[distance]
+    let step = REPEAT_STEP[distance]
+    while to < end {
+        std.bytes.store_u64_le_slice(mut bytes, to, word)
+        to += step
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn copy_around_end(mut bytes: [u8], at: u64, from: u64, length: u64, size: u64) {
+    for n in 0..length {
+        bytes[at + n] = bytes[if from + n < size { from + n } else { from + n - size }]
+    }
+}
