@@ -16,7 +16,7 @@ pub fn Seen.at(path: str, stat: std.sys.Stat) -> Seen needs { std.sys.Fs } fails
 
 /// Whether `path` names the open file `fd`, and that file did not change since. This compares the
 /// two file numbers of now, because a file system can replace the numbers that it gave before.
-priv fn Seen.is_still_at(s: Seen, path: str, fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn Seen.is_still_at(s: Seen, path: str, fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let open = std.sys.Fs.stat_fd(fd)?
     let named = std.sys.Fs.stat(path) catch {
         std.sys.IoError { kind: .NotFound, .. } => return false,
