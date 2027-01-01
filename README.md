@@ -101,7 +101,7 @@ bludzip reads data that is stored or compressed with LZMA or LZMA2. It refuses t
 - symbolic links in the archive, and files without a CRC32
 - a dictionary of more than 1 GiB, or a header of more than 64 MiB
 
-The memory for one archive grows with its dictionary, and not with the size of the files. When the files are in another order than in the zip file, bludzip needs disk space for a second temporary file, which is at most as large as the zip file.
+The memory for one archive is up to about twice its dictionary, whatever the size of the files is. With a 64 MiB dictionary, an archive of 319 MB of data took 130 MiB. When the files are in another order than in the zip file, bludzip needs disk space for a second temporary file, which is at most as large as the zip file.
 
 ## Speed
 
