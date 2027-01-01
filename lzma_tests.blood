@@ -234,10 +234,13 @@ test "refuses properties and dictionaries that are too large" {
 }
 
 test "a large dictionary takes no memory before the output needs it" {
-    let before = std.perf.heap_bytes()
+    // The decoder reserves addresses for the whole dictionary. The system gives it memory for the
+    // part that it writes to. Other tests can run in this process, so the limit is not tight.
+    let assert .Some(before) = std.perf.rss_bytes()
     let d = Decoder.lzma2(MAX_DICTIONARY, std.u64.MAX)?
     assert !d.is_finished()
-    assert std.perf.heap_bytes() - before < 200_000
+    let assert .Some(after) = std.perf.rss_bytes()
+    assert after < before + (MAX_DICTIONARY >> 4)
 }
 
 /// What the range coder writes for bits that all have even odds, as each has at first.

@@ -12,7 +12,7 @@ priv const COPY_STEP: u64 = 16
 /// destination never wraps.
 priv const OVERHANG: u64 = MAX_MATCH + 2 * COPY_STEP
 
-/// The first allocation is at most this large.
+/// At most this much of the ring is in use at the start.
 priv const FIRST_END: u64 = 65_536
 
 /// The last bytes of the output, in a ring.
@@ -21,7 +21,8 @@ pub struct Window {
     /// The size of the whole ring. It holds the dictionary and what the last step of a copy can
     /// write over.
     priv size: u64
-    /// The ring is allocated up to `size >> halvings`, and grows when the output gets there.
+    /// The ring is in use up to `size >> halvings`, and grows when the output gets there. So a small
+    /// file with a large dictionary touches little memory.
     priv halvings: u64
     priv dictionary: u64
     /// Where the next byte goes.
@@ -37,7 +38,10 @@ pub fn Window.new(dictionary: u64, output: u64) -> Window {
     let size = std.num.min(reach, output) + COPY_STEP
     let halvings: u64 = 0
     while size >> halvings > FIRST_END { halvings += 1 }
-    Window { bytes: Vec.filled((size >> halvings) + OVERHANG, 0), size, halvings, dictionary: reach }
+    // A new allocation for each step would need the old and the new ring at the same time.
+    let bytes = Vec.with_capacity<u8>(size + OVERHANG)
+    bytes.resize_u8((size >> halvings) + OVERHANG, 0)
+    Window { bytes, size, halvings, dictionary: reach }
 }
 
 pub fn Window.reset(mut w: Window) { w.position = 0 }

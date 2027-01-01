@@ -609,7 +609,7 @@ priv fn FolderReader.load(mut r: FolderReader, file: std.os.Fd) needs { std.sys.
     r.input.clear()
     r.input_used = 0
     let want = std.num.min(CHUNK, r.packed_left)
-    if std.sys.Fs.read_at(file,r.packed_at, want, mut r.input)? < want { fail bludzip.zip.Fault.Truncated }
+    if std.sys.Fs.read_at(file, r.packed_at, want, mut r.input)? < want { fail bludzip.zip.Fault.Truncated }
     r.packed_at += want
     r.packed_left -= want
 }

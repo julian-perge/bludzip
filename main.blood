@@ -16,7 +16,7 @@ exists already stays as it is.
 
 Options:
   -7      in folders, take the .7z files too
-  -d     strip the folders from the names in the zip
+  -d      strip the folders from the names in the zip
   -eFILE  add the errors to FILE
   -f      convert TorrentZip files again
   -g      do not ask when the error log has errors of an earlier run
