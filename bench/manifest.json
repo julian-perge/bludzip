@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "rivals": {
+    "trrntzip": {
+      "url": "https://github.com/0-wiz-0/trrntzip",
+      "commit": "fff9b0ccd7baf9c6fa275300aab3f482eb7b46a4"
+    },
+    "zlib": {
+      "url": "https://github.com/madler/zlib",
+      "commit": "da607da739fa6047df13e66a2af6b8bec7c2a498"
+    }
+  },
+  "workloads": [
+    { "id": "text", "kind": "Text", "files": 1, "file_bytes": 67108864, "seed": 1, "runs": 10, "opt_in": false, "sha256": "14bc9422fd6a96fdf3e53552371267603278cde8b94b97c5f77ce42ef62b92b0" },
+    { "id": "random", "kind": "Random", "files": 1, "file_bytes": 134217728, "seed": 2, "runs": 10, "opt_in": false, "sha256": "c32ee97d19cd9f0565e7a45d6faec1ed4e46f05d004a09955896b7f9fd08ab89" },
+    { "id": "zeros", "kind": "Zeros", "files": 1, "file_bytes": 536870912, "seed": 3, "runs": 10, "opt_in": false, "sha256": "3a3cfd28a1548528fee8192d426ee0c84a806771c6e9e947b8d9a6b21834fa3e" },
+    { "id": "four-letters", "kind": "FourLetters", "files": 1, "file_bytes": 4194304, "seed": 4, "runs": 10, "opt_in": false, "sha256": "0c775e3552054672818603121a3e1fa400a4a28f30bec811c43d3f7ead375d88" },
+    { "id": "tables", "kind": "Tables", "files": 1, "file_bytes": 16777216, "seed": 9, "runs": 10, "opt_in": false, "sha256": "82e62b1edef39b740519a989bc2e634a37649943bdf1854f48af976f6e728113" },
+    { "id": "small-files", "kind": "Text", "files": 2000, "file_bytes": 4096, "seed": 5, "runs": 10, "opt_in": false, "sha256": "d36026cd134a25c8b735d5cce1453890a5387d75d7420c0203f4a4ca90202e6b" },
+    { "id": "disc", "kind": "Disc", "files": 1, "file_bytes": 268435456, "seed": 6, "runs": 10, "opt_in": false, "sha256": "1a8ad41a6f4db7acde63cecabd38f168116c8a9c8488e0d8947406d451f13446" },
+    { "id": "disc-4g", "kind": "Disc", "files": 1, "file_bytes": 4508876800, "seed": 7, "runs": 6, "opt_in": true, "sha256": "060279f0841ea8b9476adce3c6119c3159c7b3105909a49fd51fe70b39254014" },
+    { "id": "smoke", "kind": "Disc", "files": 3, "file_bytes": 524288, "seed": 8, "runs": 6, "opt_in": true, "sha256": "61657f7dda23575c9f301b860b8bb7300d49df0cd30a8353241cf44a7f9e8185" }
+  ]
+}

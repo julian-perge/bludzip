@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+
+/// Runs one workload: makes its input, proves that all programs write the same file, and times them.
+namespace bludzip.bench
+
+@derive(Copy)
+pub struct Limits { pub runs: Option<u64>, pub max_load: f64, pub wait_minutes: u64 }
+
+priv const WARMUPS: u64 = 1
+
+pub fn measure(
+    w: Workload, programs: [Program], cache: str, limits: Limits, saved: Option<Report>,
+) -> Measured needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let input = "$cache/corpus/${w.id}.zip"
+    make_input(input, w)?
+    let work = "$cache/work"
+    if std.sys.Fs.exists(work)? { std.sys.Fs.remove_tree(work)? }
+    for n in 0..programs.len() { std.sys.Fs.make_dir_all("$work/$n")? }
+
+    std.sys.Stdio.eprintln("${w.id}: checking that all programs write the same file")
+    let (output_sha256, output_bytes) = common_output(input, work, programs)?
+    if output_sha256 == w.sha256 { fail Stop { why: "${w.id}: the programs left the input as it was" } }
+
+    wait_for_quiet(limits)?
+    std.sys.Stdio.eprintln("${w.id}: timing")
+    let data_bytes = sum(sizes(w))
+    let bbench: Vec<str> = [
+        "$cache/bin/bbench", "--runs", "${limits.runs ?? w.runs}", "--warmup", "$WARMUPS", "--order", "balanced",
+        "--no-verify", "--bytes", "$data_bytes", "--json", "timing.json", "--color", "never",
+    ]
+    let before = matching(saved, w)
+    if before is .Some(m) {
+        std.sys.write_text("$work/saved.json", m.bbench.encode())?
+        bbench.push("--compare")
+        bbench.push("saved.json")
+    }
+    for n in 0..programs.len() {
+        let p = programs[n]
+        let file = "$n/in.zip"
+        for argument in [
+            "--name", p.name.clone(), "--prepare", "../bin/bench stage ../corpus/${w.id}.zip $file",
+            "--cleanup", "../bin/bench verify $output_sha256 $file", std.text.join(command(p, file), " "),
+        ] { bbench.push(argument.clone()) }
+    }
+    let _ = output_of(work, bbench)?
+    let timing = read_json<Timing>("$work/timing.json")?
+    let bbench_report = read_json<std.json.Value>("$work/timing.json")?
+    std.sys.Fs.remove_tree(work)?
+
+    for line in timing.changes() { std.sys.Stdio.eprintln("${w.id}: $line") }
+    if saved.is_some() && before.is_none() { std.sys.Stdio.eprintln("${w.id}: the saved report has no run with the same input") }
+    let busy = timing.peak_load() > limits.max_load
+    Measured {
+        id: w.id.clone(), files: w.files, data_bytes, input_bytes: std.sys.Fs.stat(input)?.len, input_sha256: w.sha256.clone(),
+        output_bytes, output_sha256, peak_load: timing.peak_load(), busy, rows: timing.rows(busy), bbench: bbench_report,
+    }
+}
+
+priv fn sum(sizes: [u64]) -> u64 {
+    let total: u64 = 0
+    for size in sizes { total += size }
+    total
+}
+
+priv fn matching(saved: Option<Report>, w: Workload) -> Option<Measured> {
+    let .Some(report) = saved else { return .None }
+    for m in report.workloads { if m.id == w.id && m.input_sha256 == w.sha256 { return .Some(m.clone()) } }
+    .None
+}
+
+priv fn command(p: Program, file: str) -> Vec<str> {
+    let argv: Vec<str> = [p.path.clone()]
+    for argument in p.arguments { argv.push(argument.clone()) }
+    argv.push(file.clone())
+    argv
+}
+
+priv fn make_input(path: str, w: Workload) needs { std.sys.Fs, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    if std.sys.Fs.exists(path)? && sha256_of(path)? == w.sha256 { return }
+    std.sys.Stdio.eprintln("${w.id}: making the input")
+    try { write_input(path, w)? } catch {
+        std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: path.clone() },
+        fault => fail Stop { why: "${w.id}: $fault" },
+    }
+    let got = sha256_of(path)?
+    if got != w.sha256 { fail Stop { why: "${w.id}: the new input has the SHA-256 $got, but the manifest has ${w.sha256}" } }
+}
+
+/// The SHA-256 and the size of the file that every program makes of `input`.
+pub fn common_output(
+    input: str, work: str, programs: [Program],
+) -> (str, u64) needs { std.sys.Fs, std.sys.Process } fails { Stop, std.sys.IoError } {
+    let common: Option<(str, u64)> = .None
+    for n in 0..programs.len() {
+        let p = programs[n]
+        let file = "$work/$n/in.zip"
+        stage(input, file)?
+        let _ = output_of(work, command(p, "$n/in.zip"))?
+        let got = sha256_of(file)?
+        if common is .Some((want, _)) && got != want {
+            fail Stop { why: "the outputs differ, so no time counts: ${programs[0].name} wrote $want, and ${p.name} wrote $got" }
+        }
+        common = .Some((got, std.sys.Fs.stat(file)?.len))
+        std.sys.Fs.remove(file)?
+    }
+    let .Some(output) = common else { fail Stop { why: "there is no program to run" } }
+    output
+}
+
+priv fn wait_for_quiet(limits: Limits) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    for n in 0..limits.wait_minutes * 6 {
+        let load = load_average()?
+        if load <= limits.max_load { return }
+        if n == 0 { std.sys.Stdio.eprintln("Waiting, because the load average is ${fixed(load, 1)}") }
+        std.sys.Clock.sleep(std.time.seconds(10))
+    }
+}
+
+priv fn load_average() -> f64 needs { std.sys.Process } fails { Stop, std.sys.IoError } {
+    parse_load(output_of(".", ["uptime"])?)?
+}
+
+/// Linux writes `load average: 0.52, 0.58`, and macOS writes `load averages: 0.52 0.58`.
+priv fn parse_load(uptime: str) -> f64 fails { Stop } {
+    try {
+        let label = uptime.find("load average")?
+        let numbers = uptime.find_from(": ", label)? + 2
+        std.num.parse_f64(uptime[numbers..].trim().split(" ")[0].replace(",", ""))?
+    } catch { _ => fail Stop { why: "`uptime` shows no load average" } }
+}
+
+pub fn cpu_name() -> str needs { std.sys.Fs, std.sys.Process } fails { Stop, std.sys.IoError } {
+    if std.os.macos() { return output_of(".", ["sysctl", "-n", "machdep.cpu.brand_string"])?.trim().clone() }
+    for line in read_text("/proc/cpuinfo")?.lines() {
+        if line.starts_with("model name") { return line.split(":")[1].trim().clone() }
+    }
+    "unknown"
+}

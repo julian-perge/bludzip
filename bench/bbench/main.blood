@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+
+/// Blood's own benchmark program at the version that `package.lock` pins. Blood releases it as
+/// source only.
+namespace bludzip_bbench
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, bbench.BenchWaitSys } {
+        bbench.exec_raw(std.os.args_bytes())
+    }
+}

@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+namespace bludzip.bench
+
+priv fn workload(kind: Kind, files: u64) -> Workload {
+    Workload { id: "test", kind, files, file_bytes: 50_000, seed: 3, runs: 6, opt_in: false, sha256: "" }
+}
+
+test "content repeats for the same seed and has the size that was asked for" {
+    for kind in [Kind.Text, .Random, .Zeros, .FourLetters, .Tables, .Disc] {
+        let first = content(kind, 5, 30_001)
+        assert first.len() == 30_001
+        assert first == content(kind, 5, 30_001)
+        assert kind == .Zeros || first != content(kind, 6, 30_001)
+    }
+}
+
+test "the corpus still has the bytes that the manifest names" {
+    provide { std.sys.Host } {
+        let manifest = read_json<Manifest>("bench/manifest.json")?
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        for w in chosen(manifest, .Some("smoke"))? {
+            let path = dir.join("in.zip")?
+            write_input(path, w)?
+            assert sha256_of(path)? == w.sha256
+        }
+        assert (try { chosen(manifest, .Some("smoke,other"))?; false } catch { Stop { .. } => true })
+    }
+}
+
+test "both programs must convert an input, and nothing in it is lost" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        for w in [workload(.Disc, 1), workload(.Text, 12)] {
+            let path = dir.join("in.zip")?
+            write_input(path, w)?
+            let before = sha256_of(path)?
+            let outcome = bludzip.zip.convert(path, .{}, { _ => })?
+            assert outcome == .Rewritten { entries: w.files, bytes: sum(sizes(w)) }
+            assert sha256_of(path)? != before
+        }
+    }
+}
+
+priv fn writes(text: str) -> Program {
+    Program { name: "writes $text", path: "sh", arguments: ["-c", "printf $text > \"$$0\""], source: "", flags: "" }
+}
+
+priv fn outcome_of(programs: [Program]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.new()?
+    defer std.test.TempDir.close_quiet(move dir)
+    let input = dir.join("input.zip")?
+    std.sys.write_text(input, "input")?
+    for n in 0..programs.len() { std.sys.Fs.make_dir_all(dir.join("$n")?)? }
+    let work = std.path.parent(input) ?? "."
+    try {
+        let (sha256, _) = common_output(input, work, programs)?
+        .Ok(sha256)
+    } catch {
+        Stop { why } => .Err(why),
+        e => fail e,
+    }
+}
+
+test "a program that writes other bytes stops the benchmark" {
+    provide { std.sys.Host } {
+        assert outcome_of([writes("a"), writes("a")])? == .Ok(std.enc.hex_32(std.crypto.sha256(b"a")))
+        let wrong = outcome_of([writes("a"), writes("b")])?
+        assert wrong is .Err(why) && why.starts_with("the outputs differ, so no time counts: writes a wrote ")
+        let failing = Program { arguments: ["-c", "exit 3"], ..writes("a") }
+        let failed = outcome_of([writes("a"), failing])?
+        assert failed is .Err(why) && why.contains("exited with 3")
+    }
+}
+
+test "a run with a wrong output fails after the run" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (from, to) = (dir.join("from")?, dir.join("to")?)
+        std.sys.write_text(from, "right")?
+        stage(from, to)?
+        assert std.sys.Fs.read_text(to)? == "right"
+        let wrong = try { verify(std.enc.hex_32(std.crypto.sha256(b"other")), to)?; false } catch { Stop { .. } => true, e => fail e }
+        assert wrong
+        verify(std.enc.hex_32(std.crypto.sha256(b"right")), to)?
+        assert !std.sys.Fs.exists(to)?
+    }
+}
+
+test "reads the load average of macOS and Linux" {
+    assert parse_load("21:25  up 13 days, 15:09, 5 users, load averages: 3.74 6.19 9.17\n")? == 3.74
+    assert parse_load(" 21:25:01 up 1 day,  2:03,  1 user,  load average: 0.52, 0.58, 0.59\n")? == 0.52
+    assert (try { parse_load("21:25 up")?; false } catch { Stop { .. } => true })
+}
+
+test "names the faster program from the side of bludzip" {
+    let speedup = std.perf.stats.PerfVerdict.Slower { ratio: 0.5, ci_lo: 0.4, ci_hi: 0.625 }
+    assert verdict(speedup, false) == "bludzip is faster, 2.00x the speed (95% CI 1.60 to 2.50)"
+    assert verdict(speedup, true) == "inconclusive, the computer was busy"
+    assert verdict(.Faster { ratio: 2.0, ci_lo: 1.6, ci_hi: 2.5 }, false) == "bludzip is slower, 0.50x the speed (95% CI 0.40 to 0.63)"
+}

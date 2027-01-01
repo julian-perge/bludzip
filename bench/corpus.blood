@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+
+/// The data of the benchmarks. Every byte follows from the seed in `manifest.json`.
+namespace bludzip.bench
+
+@derive(Copy, Eq, std.Json)
+pub enum Kind {
+    Text,
+    Random,
+    Zeros,
+    /// Random picks from four letters. zlib walks its longest hash chains here.
+    FourLetters,
+    /// Records of 16 bytes: a counter, an offset that grows, and two small values.
+    Tables,
+    /// Runs of 2 KiB sectors of the other kinds, like a disc image.
+    Disc,
+}
+
+@derive(std.Json)
+pub struct Workload {
+    pub id: str
+    pub kind: Kind
+    pub files: u64
+    /// Of each file when there is one. Otherwise the sizes go from 0 to twice this.
+    pub file_bytes: u64
+    pub seed: u64
+    pub runs: u64
+    /// Runs only when `--only` names it.
+    pub opt_in: bool
+    /// Of the zip file that both programs convert.
+    pub sha256: str
+}
+
+priv const SECTOR: u64 = 2_048
+priv const DISC_RUNS: [Kind; 20] = [
+    .Zeros, .Zeros, .Zeros, .Zeros, .Zeros, .Zeros,
+    .Random, .Random, .Random, .Random, .Random, .Random, .Random, .Random,
+    .Text, .Text, .Text, .Text, .Text, .Tables,
+]
+
+/// `size` bytes of one kind, which the same arguments always repeat.
+pub fn content(kind: Kind, seed: u64, size: u64) -> Vec<u8> {
+    match kind {
+        .Text => text(seed, size),
+        .Random => std.rand.stream_bytes(seed, size),
+        .Zeros => Vec.filled(size, 0),
+        .FourLetters => {
+            let random = std.rand.stream_bytes(seed, size)
+            [b"ACGT"[(byte & 3).to_u64()] for byte in random]
+        },
+        .Tables => tables(seed, size),
+        .Disc => disc(seed, size),
+    }
+}
+
+priv fn text(seed: u64, size: u64) -> Vec<u8> {
+    let rng = std.rand.seeded(seed)
+    let words = [vocabulary_word(n) for n in 0..4_096u64]
+    let bytes = Vec.with_capacity<u8>(size + 16)
+    while bytes.len() < size {
+        // A few words are common and most are rare, as in real text.
+        let rank = rng.below(64) * rng.below(64) * rng.below(64) / 64
+        bytes.push_bytes(words[rank])
+        bytes.push(if rng.below(12) == 0 { '\n' } else { ' ' })
+    }
+    bytes.truncate(size)
+    bytes
+}
+
+priv fn vocabulary_word(n: u64) -> Vec<u8> {
+    let rng = std.rand.seeded(n)
+    ['a' + rng.below(26).to_u8() for _ in 0..2 + rng.below(9)]
+}
+
+priv fn disc(seed: u64, size: u64) -> Vec<u8> {
+    let rng = std.rand.seeded(seed)
+    let bytes = Vec.with_capacity<u8>(size + 64 * SECTOR)
+    while bytes.len() < size {
+        let run = (1 + rng.below(64)) * SECTOR
+        let run_seed = rng.next()
+        bytes.push_bytes(content(DISC_RUNS[rng.below(20)], run_seed, run))
+    }
+    bytes.truncate(size)
+    bytes
+}
+
+priv fn tables(seed: u64, size: u64) -> Vec<u8> {
+    let rng = std.rand.seeded(seed)
+    let bytes = Vec.with_capacity<u8>(size + 16)
+    let offset = rng.below(1 << 24)
+    while bytes.len() < size {
+        offset += rng.below(4_096)
+        bytes.push_u32_le((bytes.len() / 16).to_u32())
+        bytes.push_u32_le(offset.to_u32())
+        bytes.push_u32_le(rng.below(256).to_u32())
+        bytes.push_u32_le(rng.below(4).to_u32())
+    }
+    bytes.truncate(size)
+    bytes
+}
+
+priv const CHUNK: u64 = 1 << 20
+
+/// An empty stored block. In front of a deflate stream it changes the bytes and keeps the data, so
+/// a program that copies the compressed bytes cannot write the right output.
+priv const EMPTY_BLOCK: [u8; 5] = b"\x00\x00\x00\xff\xff"
+
+/// The size of each file in the zip file of `w`.
+pub fn sizes(w: Workload) -> Vec<u64> {
+    if w.files == 1 { return [w.file_bytes] }
+    let rng = std.rand.seeded(w.seed)
+    [rng.below(2 * w.file_bytes + 1) for _ in 0..w.files]
+}
+
+/// Writes the zip file of `w`. The names are in the wrong order and the seal is broken, so that
+/// every program must convert it.
+pub fn write_input(path: str, w: Workload) needs { std.sys.Fs } fails { std.sys.IoError, bludzip.zip.Fault } {
+    let file = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move file)
+    let writer = bludzip.zip.Writer.new(file)
+    let encoder = bludzip.deflate.Encoder.new()
+    let packed: Vec<u8> = []
+    let sizes = sizes(w)
+    for n in 0..w.files {
+        let size = sizes[n]
+        let crc: u32 = 0
+        writer.start("${w.files - n}.bin", size)
+        writer.write(EMPTY_BLOCK)?
+        let at: u64 = 0
+        while at < size {
+            let plain = content(w.kind, std.rand.splitmix_word(w.seed + n, at), std.num.min(CHUNK, size - at))
+            crc = std.hash.crc32_from(crc, plain)
+            encoder.write(plain, mut packed)
+            writer.write(packed)?
+            packed.clear()
+            at += plain.len()
+        }
+        encoder.finish(mut packed)
+        writer.write(packed)?
+        packed.clear()
+        writer.finish_entry(crc, size)?
+    }
+    let end = writer.finish()?
+    let _ = std.sys.Fs.write_at(file, end - 8, b"00000000")?
+}
