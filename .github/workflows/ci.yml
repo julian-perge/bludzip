@@ -60,7 +60,7 @@ jobs:
       - name: Run the built program
         run: ./bludzip -v | grep -x 'bludzip 0.0.1'
 
-      - name: Stop the built program in the middle of a file
+      - name: Stop the built program in the middle of a file, on Linux with one CPU
         run: |
           mkdir "$RUNNER_TEMP/signals"
           program=$PWD/bludzip
@@ -72,8 +72,10 @@ jobs:
             "$@" & pid=$!
             until ls bludzip-*.tmp 2> /dev/null; do sleep 0.05; done
           }
+          one_cpu=
+          if [ "$RUNNER_OS" = Linux ]; then one_cpu="taskset -c 0"; fi
           for signal in TERM HUP; do
-            start "$program" big.zip
+            start $one_cpu "$program" big.zip
             kill -s "$signal" "$pid"
             status=0
             wait "$pid" || status=$?
@@ -97,7 +99,10 @@ jobs:
           ./bludzip "$RUNNER_TEMP/old-cpu/native.zip"
           qemu-x86_64 -cpu Nehalem ./bludzip -j2 "$RUNNER_TEMP/old-cpu/emulated.zip"
           cmp "$RUNNER_TEMP/old-cpu/native.zip" "$RUNNER_TEMP/old-cpu/emulated.zip"
-          # The default build must fail there. If not, this step proves nothing.
+
+      - name: Check that the default build fails on that CPU
+        if: matrix.cpu
+        run: |
           env -u BLOOD_CPU ./blood build -o bludzip-avx2
           ! qemu-x86_64 -cpu Nehalem ./bludzip-avx2 -f "$RUNNER_TEMP/old-cpu/emulated.zip"
 

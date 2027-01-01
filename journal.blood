@@ -33,8 +33,14 @@ priv fn Journal.append(mut j: Journal, file: str, line: str) needs { std.sys.Clo
     if !(try append_to(file, text)).is_ok() { j.lost = true }
 }
 
-/// Appends `text` to `file`, and creates the file when it is missing.
-pub fn append_to(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Creates the log files that are missing. It fails when one of them cannot be written, so that a
+/// long run does not find that out in the middle.
+pub fn Journal.create_files(j: Journal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if j.log is .Some(file) { append_to(file, "")? }
+    if j.error_log is .Some(file) { append_to(file, "")? }
+}
+
+priv fn append_to(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(file, .Append)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, text)?

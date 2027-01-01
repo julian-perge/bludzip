@@ -93,44 +93,41 @@ test "fails with a message and leaves the file alone" {
 priv struct Case {
     name: str
     args: Vec<str>
-    /// Where each file stands, with its fixture before and after the run.
-    files: Vec<(str, str, str)>
+    path_before_after: Vec<(str, str, str)>
     out: str
     err: str = ""
     status: u8 = 0
 }
 
-/// The cases of trrntzip that are about its options. The files must change as they do there. The
-/// messages are those of bludzip.
 priv fn trrntzip_cases() -> Vec<Case> { [
     Case {
         name: "cli-d", args: ["-d", "-l", "directories.zip"],
-        files: [("directories.zip", "directories.tzip", "no-directories.tzip")],
+        path_before_after: [("directories.zip", "directories.tzip", "no-directories.tzip")],
         out: "directories.zip: converted\n",
     },
     Case {
         name: "cli-f", args: ["-f", "-l", "small.zip"],
-        files: [("small.zip", "small-modified.tzip", "small.tzip")],
+        path_before_after: [("small.zip", "small-modified.tzip", "small.tzip")],
         out: "small.zip: converted\n",
     },
     Case {
         name: "directories-2-d", args: ["-l", "-d", "directories-2.zip"],
-        files: [("directories-2.zip", "directories-2.tzip", "empty.tzip")],
+        path_before_after: [("directories-2.zip", "directories-2.tzip", "empty.tzip")],
         out: "directories-2.zip: converted\n",
     },
     Case {
         name: "cli-e", args: ["-eerror.log", "-l", "-g", "dupe.zip"],
-        files: [("dupe.zip", "dupe.zip", "dupe.zip")],
+        path_before_after: [("dupe.zip", "dupe.zip", "dupe.zip")],
         out: "", err: "bludzip: dupe.zip: \"abc\": the archive has more than one entry with this name\n", status: 1,
     },
     Case {
         name: "cli-e-2", args: ["-e", "-l", "-g", "dupe.zip"],
-        files: [("dupe.zip", "dupe.zip", "dupe.zip")],
+        path_before_after: [("dupe.zip", "dupe.zip", "dupe.zip")],
         out: "", err: "bludzip: dupe.zip: \"abc\": the archive has more than one entry with this name\n", status: 1,
     },
     Case {
         name: "cli-q", args: ["-q", "-l", "dir"],
-        files: [
+        path_before_after: [
             ("dir/another.zip", "small.zip", "small.tzip"),
             ("dir/moretorrentzip.zip", "small.tzip", "small.tzip"),
             ("dir/sub/one.zip", "small.zip", "small.tzip"),
@@ -140,7 +137,7 @@ priv fn trrntzip_cases() -> Vec<Case> { [
     },
     Case {
         name: "cli-s", args: ["-s", "-l", "dir"],
-        files: [
+        path_before_after: [
             ("dir/another.zip", "small.zip", "small.tzip"),
             ("dir/moretorrentzip.zip", "small.tzip", "small.tzip"),
             ("dir/sub/one.zip", "small.zip", "small.zip"),
@@ -150,7 +147,7 @@ priv fn trrntzip_cases() -> Vec<Case> { [
     },
     Case {
         name: "recurse", args: ["-l", "dir"],
-        files: [
+        path_before_after: [
             ("dir/CaSe.ZiP", "small.zip", "small.tzip"),
             ("dir/p", "small.zip", "small.zip"),
             ("dir/skip.bin", "small.zip", "small.zip"),
@@ -160,7 +157,7 @@ priv fn trrntzip_cases() -> Vec<Case> { [
     },
     Case {
         name: "recursive", args: ["-l", "dir"],
-        files: [
+        path_before_after: [
             ("dir/another.zip", "small.zip", "small.tzip"),
             ("dir/moretorrentzip.zip", "small.tzip", "small.tzip"),
             ("dir/sub/one.zip", "small.zip", "small.tzip"),
@@ -170,7 +167,7 @@ priv fn trrntzip_cases() -> Vec<Case> { [
     },
     Case {
         name: "direct", args: ["-l", "small.bin"],
-        files: [("small.bin", "small.zip", "small.tzip")],
+        path_before_after: [("small.bin", "small.zip", "small.tzip")],
         out: "small.bin: converted\n",
     },
 ] }
@@ -178,14 +175,14 @@ priv fn trrntzip_cases() -> Vec<Case> { [
 test "changes the files that trrntzip changes for the same options" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         for case in trrntzip_cases() {
-            let before = [fixture(old)? for (_, old, _) in case.files]
-            let after = [fixture(new)? for (_, _, new) in case.files]
+            let before = [fixture(old)? for (_, old, _) in case.path_before_after]
+            let after = [fixture(new)? for (_, _, new) in case.path_before_after]
             provide { std.sys.MemFs } {
                 std.sys.Fs.make_dir_all("dir/sub")?
-                for i in 0..case.files.len() { std.sys.Fs.write(case.files[i].0, before[i].clone())? }
+                for i in 0..case.path_before_after.len() { std.sys.Fs.write(case.path_before_after[i].0, before[i].clone())? }
                 let got = captured(case.args)?
                 assert "${case.name}: ${got.status}\n${got.out}${got.err}" == "${case.name}: ${case.status}\n${case.out}${case.err}"
-                for i in 0..case.files.len() { assert std.sys.Fs.read(case.files[i].0)? == after[i] }
+                for i in 0..case.path_before_after.len() { assert std.sys.Fs.read(case.path_before_after[i].0)? == after[i] }
                 assert std.sys.Fs.exists("error.log")? == (case.name == "cli-e")
             }
         }

@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 julian-perge
 
-/// Converts many zip files in one run. It first lists the files, so that no file is in the list
-/// twice, and then gives each file to one worker.
 namespace bludzip.batch
 
 pub const MAX_WORKERS: u64 = 64
 
-/// How long a signal can wait until the run notices it.
 priv const SIGNAL_POLL_NS: u64 = 100_000_000
 
 @derive(Copy)
@@ -162,7 +159,6 @@ priv fn describe(path: str, event: bludzip.zip.Event, mut notes: Vec<str>) {
     }
 }
 
-/// The error with the file that the run was at, when it names another one, such as the temporary file.
 priv fn explain(path: str, e: std.sys.IoError) -> str { if e.path == path { "$e" } else { "$path: $e" } }
 
 priv fn Batch.refuse(mut b: Batch, why: str, mut journal: Journal) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {

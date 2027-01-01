@@ -74,7 +74,7 @@ priv enum Request {
 
 priv struct BadUsage { why: str }
 
-/// Options can stand anywhere before `--`. Like trrntzip, take capital letters too.
+/// Like trrntzip, take capital letters too.
 priv fn parse(args: [str]) -> Request fails { BadUsage } {
     let work = Work {}
     let only_paths = false
@@ -162,9 +162,7 @@ priv fn convert(
     }
     if work.error_log is .Some(file) { journal.error_log = if file.is_empty() { .None } else { .Some(file.clone()) } }
     if journal.error_log is .Some(file) && work.may_ask && !confirm_old_errors(file)? { return .{ status: 1 } }
-    // Find out now if a log cannot be written, and not in the middle of a long run.
-    if journal.log is .Some(file) { bludzip.batch.append_to(file, "")? }
-    if journal.error_log is .Some(file) { bludzip.batch.append_to(file, "")? }
+    journal.create_files()?
 
     let watcher = std.sys.Signals.open(signals.to_vec())?
     defer { let _ = try watcher.close() }

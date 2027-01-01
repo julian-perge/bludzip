@@ -113,10 +113,9 @@ test "reports the temporary file of a killed run once, and keeps it" {
     }
 }
 
-/// Gives the signal time to arrive while the first files are in work.
-priv layer SlowToOpen: std.sys.Fs needs { std.sys.Clock, std.sys.Fs } {
+priv layer SlowerThanSignals: std.sys.Fs needs { std.sys.Clock, std.sys.Fs } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        std.sys.Clock.sleep(std.time.Duration { ns: 300_000_000 })
+        std.sys.Clock.sleep(std.time.Duration { ns: (3 * SIGNAL_POLL_NS).to_i64() })
         std.sys.Fs.open(path, how)?
     }
     ..
@@ -127,7 +126,7 @@ test "a signal stops the run and leaves every file as it was" {
         let small = std.sys.Fs.read("fixtures/small.zip")?
         provide { std.sys.MemFs } {
             for name in ["a.zip", "b.zip", "c.zip"] { std.sys.Fs.write(name, small)? }
-            provide { SlowToOpen } {
+            provide { SlowerThanSignals } {
                 let got = run_with(["a.zip", "b.zip", "c.zip"], .{ workers: 2 }, .Some(.Term))?
                 assert got.ending.signal == .Some(.Term) && got.ending.status == 1
                 assert got.err == "bludzip: stopped by SIGTERM\n"
