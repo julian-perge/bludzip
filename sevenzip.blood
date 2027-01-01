@@ -228,7 +228,7 @@ priv fn make(
         repack(source.archive, Files { source: source.file, target, parking: target }, entries, turns, stopped)?
     }
     std.sys.Fs.sync(target, if check { .Stable } else { .Ordered })?
-    if check { check_data(zip, target, entries, stopped)? }
+    if check { check_data(zip, target, entries, .Contents, stopped)? }
     if stopped() { fail Error.Stopped }
     if !source.is_unchanged()? { fail Error.Changed }
 
@@ -259,7 +259,7 @@ priv fn check_existing(
     if !describes(found, entries, options.strip_directories) { fail Error.OtherZip { zip: zip.clone() } }
     if options.remove {
         std.sys.Fs.sync(file, .Stable)?
-        check_data(zip, file, entries, stopped)?
+        check_data(zip, file, entries, .EveryByte, stopped)?
     }
 }
 
@@ -274,26 +274,46 @@ priv fn describes(zip: bludzip.zip.Archive, entries: [Entry], strip_directories:
     true
 }
 
+@derive(Copy, Eq)
+priv enum Check {
+    /// Enough for a zip file that this conversion just wrote.
+    Contents,
+    /// Also compresses the data again, and compares the file with what this conversion writes.
+    EveryByte,
+}
+
 /// Unpacks every entry of the zip file `zip`, open as `file`, and compares it with `entries`.
 priv fn check_data(
-    zip: str, file: std.os.Fd, entries: [Entry], stopped: || -> bool from { stopped },
+    zip: str, file: std.os.Fd, entries: [Entry], check: Check, stopped: || -> bool from { stopped },
 ) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     try {
         let found = bludzip.zip.Archive.read(file)?
         // The names have no directories any more when the user wanted that, so both answers agree.
         if !describes(found, entries, false) || !found.has_canonical_headers(file)? { fail Error.BadZip { zip: zip.clone() } }
+        let encoder = bludzip.deflate.Encoder.new()
         let data: Vec<u8> = []
-        let ends: Vec<u64> = []
+        let packed: Vec<u8> = []
         for i in 0..entries.len() {
             let reader = found.open(file, i)?
+            let at = found.entries[i].canonical_data_at()
+            let end = at + found.entries[i].packed
             reader.fill(mut data)?
             while !data.is_empty() {
                 if stopped() { fail Error.Stopped }
+                if check is .EveryByte {
+                    encoder.write(data, mut packed)
+                    if !bludzip.zip.holds(file, at, packed)? { fail Error.BadZip { zip: zip.clone() } }
+                    at += packed.len()
+                    packed.clear()
+                }
                 reader.fill(mut data)?
             }
-            ends.push(reader.end(found.entries[i])?)
+            if check is .EveryByte {
+                encoder.finish(mut packed)
+                if at + packed.len() != end || !bludzip.zip.holds(file, at, packed)? { fail Error.BadZip { zip: zip.clone() } }
+                packed.clear()
+            }
         }
-        found.check_filled(ends)?
     } catch {
         std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
         Error.Stopped => fail Error.Stopped,

@@ -514,11 +514,6 @@ test "removes the archive after a check of every entry" {
     }
 }
 
-/// Where the compressed data is in a zip file without gaps.
-priv fn is_in_data(zip: bludzip.zip.Archive, at: u64) -> bool {
-    zip.entries.any { e => at >= e.header + 30 + e.name.len() && at < e.header + 30 + e.name.len() + e.packed }
-}
-
 /// Gives the zip file another attribute in its directory, and a seal that is right for it.
 priv fn with_an_attribute(zip: [u8]) -> Vec<u8> {
     let end = zip.len() - 44
@@ -532,32 +527,23 @@ priv fn with_an_attribute(zip: [u8]) -> Vec<u8> {
     changed
 }
 
-test "does not remove the archive when a byte of its zip file is wrong outside the compressed data" {
-    let input = sealed(parts_of(mixed()))
-    let want = expected(mixed())?
-    provide { bludzip.Owners.InMemory, std.sys.MemFs } {
-        std.sys.Fs.write("in.zip", want)?
-        let file = std.sys.Fs.open("in.zip", .Read)?
-        defer std.sys.Fs.close_quiet(move file)
-        let zip = bludzip.zip.Archive.read(file)?
+test "does not remove the archive when any bit of its zip file is wrong" {
+    let items = mixed()
+    // Its deflate stream has bits that a decoder does not need to be right.
+    items.push(Item { name: "zeros", data: Vec.filled(3_000, 0) })
+    let input = sealed(parts_of(items))
+    let want = expected(items)?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("in.7z", input)?
         for at in 0..want.len() {
             for mask in [0x01u8, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80] {
                 let damaged = want.clone()
                 damaged[at] = damaged[at] ^ mask
-                std.sys.Fs.write("in.7z", input)?
                 std.sys.Fs.write("in.zip", damaged)?
-                if message_of_convert(remove: true)? != ALREADY {
-                    assert std.sys.Fs.read("in.7z")? == input
-                    continue
-                }
-                // Another deflate stream can stand for the same data. Then nothing is lost, and a new
-                // conversion gives the right bytes.
-                assert is_in_data(zip, at)
-                let _ = bludzip.zip.convert("in.zip", .{ force: true }, { _ => }, || false)?
-                assert std.sys.Fs.read("in.zip")? == want
+                assert message_of_convert(remove: true)? != ALREADY
+                assert std.sys.Fs.read("in.7z")? == input
             }
         }
-        std.sys.Fs.write("in.7z", input)?
         std.sys.Fs.write("in.zip", with_an_attribute(want))?
         assert message_of_convert(remove: true)? == "the check of in.zip failed, so the .7z file stays"
         for extra in [0u8, 1] {
@@ -565,6 +551,40 @@ test "does not remove the archive when a byte of its zip file is wrong outside t
             longer.push(extra)
             std.sys.Fs.write("in.zip", longer)?
             assert message_of_convert(remove: true)? != ALREADY
+        }
+    }
+}
+
+/// A zip file with the seal of TorrentZip, but with this compressed data for its one file "a".
+priv fn zip_of(packed: [u8], data: [u8]) -> Vec<u8> fails { bludzip.zip.Fault, std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        let file = std.sys.Fs.open("one.zip", .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        let writer = bludzip.zip.Writer.new(file)
+        writer.start(b"a", data.len())
+        writer.write(packed)?
+        writer.finish_entry(std.hash.crc32(data), data.len())?
+        let _ = writer.finish()?
+        std.sys.Fs.read("one.zip")?
+    }
+}
+
+test "removes the archive only when its zip file has the deflate stream of TorrentZip" {
+    let data = std.rand.stream_bytes(5, 3 * CHUNK + 7)
+    let one: Vec<Item> = [Item { name: "a", data: data.clone() }]
+    let right: Vec<u8> = []
+    let encoder = bludzip.deflate.Encoder.new()
+    encoder.write(data, mut right)
+    encoder.finish(mut right)
+    let with_empty_block: Vec<u8> = [0, 0, 0, 0xff, 0xff]
+    with_empty_block.push_bytes(right)
+    for (packed, is_right) in [(right, true), (with_empty_block, false), (std.compress.deflate.deflate(data), false)] {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("in.7z", sealed(parts_of(one)))?
+            std.sys.Fs.write("in.zip", zip_of(packed, data)?)?
+            assert message_of_convert()? == ALREADY
+            let want = if is_right { ALREADY } else { "the check of in.zip failed, so the .7z file stays" }
+            assert message_of_convert(remove: true)? == want
         }
     }
 }
@@ -587,7 +607,11 @@ test "removes an archive that torrent7z signed, but not one with a signature tha
         other_mark[whole.len() + 4] = 0
         let other_name = signed.clone()
         other_name[signed.len() - 1] = 'b'
-        for input in [twice, longer, other_mark, other_name] {
+        let without_checksum = whole.clone()
+        without_checksum.push_bytes(signed.view_of()[whole.len() + 4..])
+        let with_half_of_it = whole.clone()
+        with_half_of_it.push_bytes(signed.view_of()[whole.len() + 2..])
+        for input in [twice, longer, other_mark, other_name, without_checksum, with_half_of_it] {
             assert converted(input)?.error == ""
             assert converted(input, remove: true)?.error == "it has bytes that belong to no file, so -r does not remove it"
         }

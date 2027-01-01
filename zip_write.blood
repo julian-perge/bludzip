@@ -124,7 +124,12 @@ pub fn Archive.has_canonical_headers(archive: Archive, file: std.os.Fd) -> bool 
     data_end == archive.directory_at && central_end + end.len() == archive.file_size && holds(file, central_end, end)?
 }
 
-priv fn holds(file: std.os.Fd, at: u64, wanted: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Where the compressed data of an entry starts, in a file with canonical headers.
+pub fn Entry.canonical_data_at(entry: Entry) -> u64 {
+    entry.header + local_header(entry.name, entry.crc, entry.packed, entry.size).len()
+}
+
+pub fn holds(file: std.os.Fd, at: u64, wanted: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let found = std.bytes.Bytes.with_capacity(wanted.len())
     let _ = std.sys.Fs.read_at(file, at, wanted.len(), mut found)?
     std.bytes.eq(found, wanted)
