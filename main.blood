@@ -2,7 +2,7 @@
 // Copyright (C) 2026 julian-perge
 namespace bludzip
 
-priv const VERSION: str = "bludzip 0.0.1"
+priv const VERSION: str = "bludzip 0.1.0"
 
 priv const USAGE: str = "usage: bludzip [-dfghqsv] [-e[FILE]] [-jN] [-l[DIR]] ZIPFILE|FOLDER..."
 

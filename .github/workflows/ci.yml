@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -24,10 +25,12 @@ jobs:
       matrix:
         include:
           - os: macos-15
+            program: bludzip-macos-arm64
           - os: ubuntu-24.04
           # Blood builds for CPUs with AVX2 by default. This build also runs on older ones.
           - os: ubuntu-24.04
             cpu: generic
+            program: bludzip-linux-x86-64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -47,9 +50,12 @@ jobs:
         if: runner.os == 'Linux'
         run: shellcheck blood
 
-      - name: Build for older CPUs
+      - name: Build for older CPUs and older systems
         if: matrix.cpu
-        run: echo "BLOOD_CPU=${{ matrix.cpu }}" >> "$GITHUB_ENV"
+        run: |
+          echo "BLOOD_CPU=${{ matrix.cpu }}" >> "$GITHUB_ENV"
+          # Without this, the program needs glibc 2.36, which Ubuntu 22.04 and RHEL 9 do not have.
+          echo "BLOOD_NO_RELR=1" >> "$GITHUB_ENV"
 
       - run: ./blood --version
       - run: ./blood check
@@ -58,7 +64,16 @@ jobs:
       - run: ./blood build -o bludzip
 
       - name: Run the built program
-        run: ./bludzip -v | grep -x 'bludzip 0.0.1'
+        run: |
+          version=$(sed -n 's/^## \([0-9.]*\) .*/\1/p' CHANGELOG.md | head -n 1)
+          ./bludzip -v | grep -xF "bludzip $version"
+
+      - name: Check that the program for older CPUs needs no newer glibc than 2.34
+        if: matrix.cpu
+        run: |
+          newest=$(objdump -p bludzip | grep -o 'GLIBC_[0-9A-Z_.]*' | sort -V | tail -n 1)
+          echo "$newest"
+          printf '%s\n' "$newest" GLIBC_2.34 | sort -VC
 
       - name: Stop the built program in the middle of a file, on Linux with one CPU
         run: |
@@ -170,10 +185,10 @@ jobs:
           env -u BLOOD_CPU ./blood build -o bludzip-avx2
           ! qemu-x86_64 -cpu Nehalem ./bludzip-avx2 -f "$RUNNER_TEMP/old-cpu/emulated.zip"
 
-      - name: Keep the program for older CPUs
-        if: matrix.cpu
+      - name: Keep the program for a release
+        if: matrix.program
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bludzip-linux-x86-64
+          name: ${{ matrix.program }}
           path: bludzip
           if-no-files-found: error
