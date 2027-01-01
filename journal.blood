@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+namespace bludzip.batch
+
+/// Where the messages of a run go: the standard streams, and log files when the user asks for them.
+pub struct Journal {
+    /// Gets every message with its time.
+    pub log: Option<str> = .None
+    /// Gets the errors with their time.
+    pub error_log: Option<str> = .None
+    /// Whether a message could not be written to its place. The run goes on without it.
+    pub lost: bool = false
+    /// Whether the output is a pipe that nobody reads any more.
+    pub closed: bool = false
+}
+
+pub fn Journal.say(mut j: Journal, line: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    match try std.sys.Stdio.write_out("$line\n") {
+        .Ok(_) => {},
+        .Err(std.sys.IoError { kind: .BrokenPipe, .. }) => j.closed = true,
+        .Err(_) => j.lost = true,
+    }
+    j.note(line)
+}
+
+pub fn Journal.complain(mut j: Journal, line: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bludzip: $line")
+    j.note(line)
+    if j.error_log is .Some(file) { j.append(file.clone(), line) }
+}
+
+/// Writes to the log only.
+pub fn Journal.note(mut j: Journal, line: str) needs { std.sys.Clock, std.sys.Fs } {
+    if j.log is .Some(file) { j.append(file.clone(), line) }
+}
+
+priv fn Journal.append(mut j: Journal, file: str, line: str) needs { std.sys.Clock, std.sys.Fs } {
+    let text = "${std.time.format_rfc3339(whole_second(std.sys.Clock.wall()))} $line\n"
+    if !(try append_to(file, text)).is_ok() { j.lost = true }
+}
+
+/// Creates the log files that are missing. It fails when one of them cannot be written, so that a
+/// long run does not find that out in the middle.
+pub fn Journal.create_files(j: Journal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if j.log is .Some(file) { append_to(file, "")? }
+    if j.error_log is .Some(file) { append_to(file, "")? }
+}
+
+priv fn append_to(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(file, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+pub fn whole_second(t: std.time.Timestamp) -> std.time.Timestamp { std.time.Timestamp { ns: t.ns - t.ns % 1_000_000_000 } }
