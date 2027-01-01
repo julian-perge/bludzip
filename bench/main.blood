@@ -126,6 +126,8 @@ priv fn run(
         .Some(path) => .Some(read_json<Report>(path)?),
         .None => .None,
     }
+    let cpu = cpu_name()?
+    if saved is .Some(s) && s.cpu != cpu { fail Stop { why: "the saved report is from another CPU, ${s.cpu}" } }
     let workloads = chosen(manifest, options.only)?
 
     let cache = std.sys.Env.var_non_empty("BLUDZIP_BENCH_CACHE") ?? "${std.sys.cache_dir() ?? "$repo/../.cache"}/bludzip-bench"
@@ -141,7 +143,7 @@ priv fn run(
     for program in build_rivals(manifest.rivals, cache)? { programs.push(program.clone()) }
 
     let report = Report {
-        created: std.time.format_rfc3339(std.sys.Clock.wall()), cpu: cpu_name()?, toolchain, programs, max_load: options.max_load, workloads: [],
+        created: std.time.format_rfc3339(std.sys.Clock.wall()), cpu, toolchain, programs, max_load: options.max_load, workloads: [],
     }
     let limits = Limits { runs: options.runs, max_load: options.max_load, wait_minutes: options.wait }
     for w in workloads { report.workloads.push(measure(w, report.programs, cache, limits, saved)?) }

@@ -71,6 +71,8 @@ priv struct Comparison { rows: Vec<ComparisonRow> }
 @derive(std.Json)
 priv struct ComparisonRow { name: str, baseline_median_s: f64, current_median_s: f64, verdict: str }
 
+priv const BUSY: str = "inconclusive, the computer was busy"
+
 pub fn Timing.peak_load(t: Timing) -> f64 { t.host.loadavg_peak_1m }
 
 pub fn Timing.rows(t: Timing, busy: bool) -> Vec<Row> {
@@ -88,7 +90,7 @@ pub fn Timing.rows(t: Timing, busy: bool) -> Vec<Row> {
 
 /// bbench divides the time of bludzip by the time of the other program.
 priv fn verdict(v: std.perf.stats.PerfVerdict, busy: bool) -> str {
-    if busy { return "inconclusive, the computer was busy" }
+    if busy { return BUSY }
     match v {
         .Slower { ratio, ci_lo, ci_hi } => "bludzip is faster, ${speed(ratio, ci_lo, ci_hi)}",
         .Faster { ratio, ci_lo, ci_hi } => "bludzip is slower, ${speed(ratio, ci_lo, ci_hi)}",
@@ -126,7 +128,10 @@ pub fn Report.table(r: Report) -> str {
     out
 }
 
-pub fn Timing.changes(t: Timing) -> Vec<str> {
+pub fn Timing.changes(t: Timing, busy: bool) -> Vec<str> {
     let .Some(c) = t.comparison else { return [] }
-    ["${r.name}: ${fixed(r.baseline_median_s, 3)} s before, ${fixed(r.current_median_s, 3)} s now, ${r.verdict}" for r in c.rows]
+    [
+        "${r.name}: ${fixed(r.baseline_median_s, 3)} s before, ${fixed(r.current_median_s, 3)} s now, ${if busy { BUSY } else { r.verdict }}"
+        for r in c.rows
+    ]
 }

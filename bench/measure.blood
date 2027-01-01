@@ -47,9 +47,10 @@ pub fn measure(
     let bbench_report = read_json<std.json.Value>("$work/timing.json")?
     std.sys.Fs.remove_tree(work)?
 
-    for line in timing.changes() { std.sys.Stdio.eprintln("${w.id}: $line") }
-    if saved.is_some() && before.is_none() { std.sys.Stdio.eprintln("${w.id}: the saved report has no run with the same input") }
     let busy = timing.peak_load() > limits.max_load
+    let was_busy = if before is .Some(m) { m.busy } else { false }
+    for line in timing.changes(busy || was_busy) { std.sys.Stdio.eprintln("${w.id}: $line") }
+    if saved.is_some() && before.is_none() { std.sys.Stdio.eprintln("${w.id}: the saved report has no run with the same input") }
     Measured {
         id: w.id.clone(), files: w.files, data_bytes, input_bytes: std.sys.Fs.stat(input)?.len, input_sha256: w.input_sha256.clone(),
         output_bytes: output.bytes, output_sha256: output.sha256, peak_load: timing.peak_load(), busy, rows: timing.rows(busy), bbench: bbench_report,
