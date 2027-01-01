@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 julian-perge
 
-/// The encoder alone, for `./blood bench`. Each iteration compresses 1 MiB.
-/// `deflate_tests.blood` proves that the encoder writes the right bytes.
 namespace bludzip.bench
 
 priv fn encode(mut b: std.perf.Bencher, kind: Kind) -> u64 {

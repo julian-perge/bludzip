@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 julian-perge
 
-/// Runs one workload: makes its input, proves that all programs write the same file, and times them.
 namespace bludzip.bench
 
 @derive(Copy)
@@ -19,8 +18,8 @@ pub fn measure(
     for n in 0..programs.len() { std.sys.Fs.make_dir_all("$work/$n")? }
 
     std.sys.Stdio.eprintln("${w.id}: checking that all programs write the same file")
-    let (output_sha256, output_bytes) = common_output(input, work, programs)?
-    if output_sha256 == w.sha256 { fail Stop { why: "${w.id}: the programs left the input as it was" } }
+    let output = common_output(input, work, programs)?
+    if output.sha256 == w.input_sha256 { fail Stop { why: "${w.id}: the programs left the input as it was" } }
 
     wait_for_quiet(limits)?
     std.sys.Stdio.eprintln("${w.id}: timing")
@@ -40,7 +39,7 @@ pub fn measure(
         let file = "$n/in.zip"
         for argument in [
             "--name", p.name.clone(), "--prepare", "../bin/bench stage ../corpus/${w.id}.zip $file",
-            "--cleanup", "../bin/bench verify $output_sha256 $file", std.text.join(command(p, file), " "),
+            "--cleanup", "../bin/bench verify ${output.sha256} $file", std.text.join(command(p, file), " "),
         ] { bbench.push(argument.clone()) }
     }
     let _ = output_of(work, bbench)?
@@ -52,8 +51,8 @@ pub fn measure(
     if saved.is_some() && before.is_none() { std.sys.Stdio.eprintln("${w.id}: the saved report has no run with the same input") }
     let busy = timing.peak_load() > limits.max_load
     Measured {
-        id: w.id.clone(), files: w.files, data_bytes, input_bytes: std.sys.Fs.stat(input)?.len, input_sha256: w.sha256.clone(),
-        output_bytes, output_sha256, peak_load: timing.peak_load(), busy, rows: timing.rows(busy), bbench: bbench_report,
+        id: w.id.clone(), files: w.files, data_bytes, input_bytes: std.sys.Fs.stat(input)?.len, input_sha256: w.input_sha256.clone(),
+        output_bytes: output.bytes, output_sha256: output.sha256, peak_load: timing.peak_load(), busy, rows: timing.rows(busy), bbench: bbench_report,
     }
 }
 
@@ -65,7 +64,7 @@ priv fn sum(sizes: [u64]) -> u64 {
 
 priv fn matching(saved: Option<Report>, w: Workload) -> Option<Measured> {
     let .Some(report) = saved else { return .None }
-    for m in report.workloads { if m.id == w.id && m.input_sha256 == w.sha256 { return .Some(m.clone()) } }
+    for m in report.workloads { if m.id == w.id && m.input_sha256 == w.input_sha256 { return .Some(m.clone()) } }
     .None
 }
 
@@ -77,31 +76,32 @@ priv fn command(p: Program, file: str) -> Vec<str> {
 }
 
 priv fn make_input(path: str, w: Workload) needs { std.sys.Fs, std.sys.Stdio } fails { Stop, std.sys.IoError } {
-    if std.sys.Fs.exists(path)? && sha256_of(path)? == w.sha256 { return }
+    if std.sys.Fs.exists(path)? && sha256_of(path)? == w.input_sha256 { return }
     std.sys.Stdio.eprintln("${w.id}: making the input")
     try { write_input(path, w)? } catch {
         std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: path.clone() },
         fault => fail Stop { why: "${w.id}: $fault" },
     }
     let got = sha256_of(path)?
-    if got != w.sha256 { fail Stop { why: "${w.id}: the new input has the SHA-256 $got, but the manifest has ${w.sha256}" } }
+    if got != w.input_sha256 { fail Stop { why: "${w.id}: the new input has the SHA-256 $got, but the manifest has ${w.input_sha256}" } }
 }
 
-/// The SHA-256 and the size of the file that every program makes of `input`.
+pub struct Output { pub sha256: str, pub bytes: u64 }
+
 pub fn common_output(
     input: str, work: str, programs: [Program],
-) -> (str, u64) needs { std.sys.Fs, std.sys.Process } fails { Stop, std.sys.IoError } {
-    let common: Option<(str, u64)> = .None
+) -> Output needs { std.sys.Fs, std.sys.Process } fails { Stop, std.sys.IoError } {
+    let common: Option<Output> = .None
     for n in 0..programs.len() {
         let p = programs[n]
         let file = "$work/$n/in.zip"
         stage(input, file)?
         let _ = output_of(work, command(p, "$n/in.zip"))?
         let got = sha256_of(file)?
-        if common is .Some((want, _)) && got != want {
-            fail Stop { why: "the outputs differ, so no time counts: ${programs[0].name} wrote $want, and ${p.name} wrote $got" }
+        if common is .Some(want) && got != want.sha256 {
+            fail Stop { why: "the outputs differ, so no time counts: ${programs[0].name} wrote ${want.sha256}, and ${p.name} wrote $got" }
         }
-        common = .Some((got, std.sys.Fs.stat(file)?.len))
+        common = .Some(Output { sha256: got, bytes: std.sys.Fs.stat(file)?.len })
         std.sys.Fs.remove(file)?
     }
     let .Some(output) = common else { fail Stop { why: "there is no program to run" } }
@@ -118,7 +118,7 @@ priv fn wait_for_quiet(limits: Limits) needs { std.sys.Clock, std.sys.Process, s
 }
 
 priv fn load_average() -> f64 needs { std.sys.Process } fails { Stop, std.sys.IoError } {
-    parse_load(output_of(".", ["uptime"])?)?
+    parse_load(output_of(".", ["env", "LC_ALL=C", "uptime"])?)?
 }
 
 /// Linux writes `load average: 0.52, 0.58`, and macOS writes `load averages: 0.52 0.58`.

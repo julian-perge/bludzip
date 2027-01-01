@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 julian-perge
 
-/// Builds the programs that a benchmark runs, all of them optimised and for the same CPU.
 namespace bludzip.bench
 
 pub struct Stop { pub why: str }
@@ -19,7 +18,6 @@ pub struct Rivals { pub trrntzip: Source, pub zlib: Source }
 @derive(std.Json)
 pub struct Program {
     pub name: str
-    /// From the work folder in the cache.
     pub path: str
     pub arguments: Vec<str> = []
     pub source: str
@@ -29,7 +27,6 @@ pub struct Program {
 @derive(std.Json)
 pub struct Toolchain { pub blood: str, pub c_compiler: str, pub cmake: str, pub bbench: str, pub cpu_target: str }
 
-/// Runs a command to its end and returns what it printed.
 pub fn output_of(folder: str, argv: [str]) -> str needs { std.sys.Process } fails { Stop, std.sys.IoError } {
     let command = std.sys.command(argv[0])
     for argument in argv[1..] { std.sys.arg(mut command, argument) }
@@ -66,7 +63,7 @@ priv fn cpu_target() -> str needs { std.sys.Env } {
 
 priv fn c_flags() -> str needs { std.sys.Env } {
     let cpu = cpu_target()
-    if std.os.macos() { "-mcpu=$cpu" } else if cpu == "generic" { "-march=x86-64" } else { "-march=$cpu" }
+    if cpu == "generic" { "" } else if std.os.macos() { "-mcpu=$cpu" } else { "-march=$cpu" }
 }
 
 pub fn build_bludzip(repo: str, cache: str) -> Program needs { std.sys.Process } fails { Stop, std.sys.IoError } {

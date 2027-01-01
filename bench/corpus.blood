@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 julian-perge
 
-/// The data of the benchmarks. Every byte follows from the seed in `manifest.json`.
 namespace bludzip.bench
 
 @derive(Copy, Eq, std.Json)
@@ -9,11 +8,8 @@ pub enum Kind {
     Text,
     Random,
     Zeros,
-    /// Random picks from four letters. zlib walks its longest hash chains here.
     FourLetters,
-    /// Records of 16 bytes: a counter, an offset that grows, and two small values.
     Tables,
-    /// Runs of 2 KiB sectors of the other kinds, like a disc image.
     Disc,
 }
 
@@ -22,14 +18,11 @@ pub struct Workload {
     pub id: str
     pub kind: Kind
     pub files: u64
-    /// Of each file when there is one. Otherwise the sizes go from 0 to twice this.
     pub file_bytes: u64
     pub seed: u64
     pub runs: u64
-    /// Runs only when `--only` names it.
     pub opt_in: bool
-    /// Of the zip file that both programs convert.
-    pub sha256: str
+    pub input_sha256: str
 }
 
 priv const SECTOR: u64 = 2_048
@@ -39,7 +32,6 @@ priv const DISC_RUNS: [Kind; 20] = [
     .Text, .Text, .Text, .Text, .Text, .Tables,
 ]
 
-/// `size` bytes of one kind, which the same arguments always repeat.
 pub fn content(kind: Kind, seed: u64, size: u64) -> Vec<u8> {
     match kind {
         .Text => text(seed, size),
@@ -59,7 +51,6 @@ priv fn text(seed: u64, size: u64) -> Vec<u8> {
     let words = [vocabulary_word(n) for n in 0..4_096u64]
     let bytes = Vec.with_capacity<u8>(size + 16)
     while bytes.len() < size {
-        // A few words are common and most are rare, as in real text.
         let rank = rng.below(64) * rng.below(64) * rng.below(64) / 64
         bytes.push_bytes(words[rank])
         bytes.push(if rng.below(12) == 0 { '\n' } else { ' ' })
@@ -106,15 +97,14 @@ priv const CHUNK: u64 = 1 << 20
 /// a program that copies the compressed bytes cannot write the right output.
 priv const EMPTY_BLOCK: [u8; 5] = b"\x00\x00\x00\xff\xff"
 
-/// The size of each file in the zip file of `w`.
 pub fn sizes(w: Workload) -> Vec<u64> {
     if w.files == 1 { return [w.file_bytes] }
     let rng = std.rand.seeded(w.seed)
     [rng.below(2 * w.file_bytes + 1) for _ in 0..w.files]
 }
 
-/// Writes the zip file of `w`. The names are in the wrong order and the seal is broken, so that
-/// every program must convert it.
+/// Writes the zip file of `w`. trrntzip and bludzip skip a file with a valid seal, so this one is
+/// broken. The names are in the wrong order.
 pub fn write_input(path: str, w: Workload) needs { std.sys.Fs } fails { std.sys.IoError, bludzip.zip.Fault } {
     let file = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
     defer std.sys.Fs.close_quiet(move file)

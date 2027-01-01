@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 julian-perge
 
-/// The report of a run, and the parts of bbench's own report that it reads.
 namespace bludzip.bench
 
 @derive(std.Json)
@@ -23,12 +22,10 @@ pub struct Measured {
     pub input_bytes: u64
     pub input_sha256: str
     pub output_bytes: u64
-    /// Of the file that every program wrote in every run.
     pub output_sha256: str
     pub peak_load: f64
     pub busy: bool
     pub rows: Vec<Row>
-    /// The whole report of bbench, with every sample.
     pub bbench: std.json.Value
 }
 
@@ -39,10 +36,8 @@ pub struct Row {
     pub median_s: f64
     pub min_s: f64
     pub max_s: f64
-    /// User and system time together, as a part of the elapsed time.
     pub cpu_share: f64
     pub peak_memory_bytes: u64
-    /// How bludzip did against this program.
     pub verdict: str
 }
 
@@ -131,7 +126,6 @@ pub fn Report.table(r: Report) -> str {
     out
 }
 
-/// One line for each program, against the saved report that bbench got.
 pub fn Timing.changes(t: Timing) -> Vec<str> {
     let .Some(c) = t.comparison else { return [] }
     ["${r.name}: ${fixed(r.baseline_median_s, 3)} s before, ${fixed(r.current_median_s, 3)} s now, ${r.verdict}" for r in c.rows]

@@ -3,7 +3,7 @@
 namespace bludzip.bench
 
 priv fn workload(kind: Kind, files: u64) -> Workload {
-    Workload { id: "test", kind, files, file_bytes: 50_000, seed: 3, runs: 6, opt_in: false, sha256: "" }
+    Workload { id: "test", kind, files, file_bytes: 50_000, seed: 3, runs: 6, opt_in: false, input_sha256: "" }
 }
 
 test "content repeats for the same seed and has the size that was asked for" {
@@ -23,7 +23,7 @@ test "the corpus still has the bytes that the manifest names" {
         for w in chosen(manifest, .Some("smoke"))? {
             let path = dir.join("in.zip")?
             write_input(path, w)?
-            assert sha256_of(path)? == w.sha256
+            assert sha256_of(path)? == w.input_sha256
         }
         assert (try { chosen(manifest, .Some("smoke,other"))?; false } catch { Stop { .. } => true })
     }
@@ -56,8 +56,7 @@ priv fn outcome_of(programs: [Program]) -> Result<str, str> needs { std.sys.Env,
     for n in 0..programs.len() { std.sys.Fs.make_dir_all(dir.join("$n")?)? }
     let work = std.path.parent(input) ?? "."
     try {
-        let (sha256, _) = common_output(input, work, programs)?
-        .Ok(sha256)
+        .Ok(common_output(input, work, programs)?.sha256)
     } catch {
         Stop { why } => .Err(why),
         e => fail e,

@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 julian-perge
 
-/// Compares the speed of bludzip with that of trrntzip. `bench/README.md` explains it.
-///
-/// bbench times the programs. Before each run it calls this program to put a new copy of the input
-/// in place, and after each run to check the output, so no time counts for a wrong output.
 namespace bludzip.bench
 
 @derive(std.Json)
