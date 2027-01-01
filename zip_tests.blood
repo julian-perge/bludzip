@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+namespace bludzip.zip
+
+priv struct Run {
+    outcome: Option<Outcome>
+    error: str
+    log: str
+    bytes: Vec<u8>
+}
+
+priv fn converted(input: [u8], options: Options = Options {}) -> Run fails { std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("in.zip", input.to_vec())?
+        let log = ""
+        let error = ""
+        let outcome: Option<Outcome> = try {
+            .Some(convert("in.zip", options, { event =>
+                match event {
+                    .Started | .Added => {},
+                    .Dropped { name } => log.push("-${std.text.from_utf8_lossy(name)} "),
+                    .Adding { name, .. } => log.push("+${std.text.from_utf8_lossy(name)} "),
+                }
+            })?)
+        } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            e => { error = describe(e); .None },
+        }
+        assert std.sys.Fs.list(".")?.len() == 1
+        Run { outcome, error, log, bytes: std.sys.Fs.read("in.zip")? }
+    }
+}
+
+priv fn describe(e: Error) -> str { "$e" }
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("fixtures/$name")? }
+
+priv const CONVERSIONS: [(str, str, str); 10] = [
+    ("backslash.zip", "backslash.tzip", "+\\ "),
+    ("dircase.zip", "dircase.tzip", "-A/ -a/ +A/x +a/y "),
+    ("directories.zip", "directories.tzip", "-a/ +a/y -b/ +b/x "),
+    ("directories-2.zip", "directories-2.tzip", "-a/ +a/c/ +b/ "),
+    ("empty.zip", "empty.tzip", ""),
+    ("modified.zip", "modified.tzip", "+modified.txt +test.txt "),
+    ("no-directories-swapped.tzip", "no-directories.tzip", "+x +y "),
+    ("small.zip", "small.tzip", "+test.txt "),
+    ("sort-unsorted.zip", "sort-sorted.tzip", "+- +1 +a +Z "),
+    ("sort-unsorted-dupes.zip", "sort-sorted-dupes.tzip", "+ABC +abc +DEF +def "),
+]
+
+test "writes the bytes of trrntzip" {
+    provide { std.sys.Host } {
+        for (input, expected, log) in CONVERSIONS {
+            let got = converted(fixture(input)?)?
+            assert got.error == ""
+            assert got.log == log
+            assert got.bytes == fixture(expected)?
+        }
+        assert converted(fixture("longname.zip")?)?.bytes == fixture("longname.tzip")?
+    }
+}
+
+test "keeps the permissions of the file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("in.zip")?
+        let all_write = 0x1b6u32
+        let owner_only = 0x180u32
+        for mode in [all_write, owner_only] {
+            std.sys.Fs.write(path, fixture("small.zip")?)?
+            let file = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move file)
+            std.sys.set_file_mode(file, mode)?
+            let _ = convert(path, .{}, { _ => })?
+            assert std.sys.Fs.read(path)? == fixture("small.tzip")?
+            assert std.sys.Fs.stat(path)?.mode.to_u32() & 0xfff == mode
+        }
+    }
+}
+
+priv fn io_error_of(path: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    try {
+        let _ = convert(path, .{}, { _ => })?
+        .None
+    } catch {
+        std.sys.IoError { kind, path: at } => .Some("${std.sys.IoError { kind, path: at }}"),
+        e => fail e,
+    }
+}
+
+test "does not overwrite a temporary file that exists already" {
+    provide { std.sys.Host } {
+        let input = fixture("small.zip")?
+        provide { std.sys.MemFs } {
+            let (pid, nonce) = std.sys.Fs.temp_seed("bludzip")
+            let temp = "bludzip-$pid-$nonce.tmp"
+            std.sys.Fs.write("in.zip", input)?
+            std.sys.Fs.write(temp, b"precious".to_vec())?
+            assert io_error_of("in.zip")? == .Some("$temp: File exists")
+            assert std.sys.Fs.read("in.zip")? == input
+            assert std.sys.Fs.read_text(temp)? == "precious"
+        }
+    }
+}
+
+priv layer FullDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(_fd: std.os.Fd, _at: u64, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSPC, "") }
+    ..
+}
+
+test "names the file when the disk is full, and leaves it alone" {
+    provide { std.sys.Host } {
+        let input = fixture("small.zip")?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("in.zip", input)?
+            provide { FullDisk } {
+                assert io_error_of("in.zip")? == .Some("in.zip: No space left on device")
+            }
+            assert std.sys.Fs.read("in.zip")? == input
+            assert std.sys.Fs.list(".")?.len() == 1
+        }
+    }
+}
+
+test "leaves a valid TorrentZip file alone" {
+    provide { std.sys.Host } {
+        for name in ["empty.tzip", "small.tzip", "small-modified.tzip", "directories-2.tzip", "sort-sorted-dupes.tzip"] {
+            let input = fixture(name)?
+            let got = converted(input)?
+            assert got.outcome == .Some(.AlreadyTorrentZip)
+            assert got.bytes == input
+        }
+    }
+}
+
+test "rewrites a valid TorrentZip file on request" {
+    provide { std.sys.Host } {
+        let got = converted(fixture("small-modified.tzip")?, force: true)?
+        assert got.outcome == .Some(.Rewritten { entries: 1, bytes: 31 })
+        assert got.bytes == fixture("small.tzip")?
+    }
+}
+
+test "strips directories on request" {
+    provide { std.sys.Host } {
+        let got = converted(fixture("directories.tzip")?, strip_directories: true)?
+        assert got.log == "+x +y "
+        assert got.bytes == fixture("no-directories.tzip")?
+        let emptied = converted(fixture("directories-2.tzip")?, strip_directories: true)?
+        assert emptied.log == "-a/c/ -b/ "
+        assert emptied.bytes == fixture("empty.tzip")?
+    }
+}
+
+priv fn status_with_seal(small: [u8], crc: str) -> Status fails { Error, std.sys.IoError } {
+    let input = small[0..small.len() - 8].to_vec()
+    input.push_bytes(crc)
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("in.zip", input)?
+        let file = std.sys.Fs.open("in.zip", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        Archive.read(file)?.status()
+    }
+}
+
+test "reads the CRC32 in the comment like strtoul" {
+    provide { std.sys.Host } {
+        let input = fixture("small.tzip")?
+        let crc = std.text.from_utf8_slice(input.view_of()[input.len() - 8..])?
+        assert status_with_seal(input, std.text.ascii_lower_str(crc))? == .TorrentZip
+        assert status_with_seal(input, "00000000")? == .Changed
+        assert status_with_seal(input, "0000000g")? == .NoSeal
+    }
+    assert parse_hex(b" \t+0x1aF") == .Some(0x1af)
+    assert parse_hex(b"-0000001") == .Some(std.u64.MAX)
+    assert parse_hex(b"12345 78").is_none()
+    assert parse_hex(b"      0x").is_none()
+    assert parse_hex(b"       -").is_none()
+}
+
+test "sorts without case, then by byte value" {
+    let sorted = ["-", "[", "_", "A", "a", "A/x", "a/y", "AB", "aB", "ab", "B", "z", "\u{c9}", "\u{e9}"]
+    for i in 1..sorted.len() {
+        assert compare(sorted[i - 1], sorted[i]) is .Less
+        assert compare(sorted[i], sorted[i - 1]) is .Greater
+    }
+}
+
+priv fn joined(lines: [str]) -> str { std.text.join(lines.to_vec(), "").replace(" ", "") }
+
+priv fn write_large(file: std.os.Fd) -> (u64, u64) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let writer = Writer.new(file)
+    writer.start(b"a", LIMIT32)
+    writer.write(b"\x03\x00")?
+    writer.finish_entry(0x1122_3344, LIMIT32)?
+    writer.start(b"b", LIMIT32 + 9)
+    writer.at += LIMIT32
+    writer.finish_entry(0x5566_7788, LIMIT32 + 9)?
+    writer.start(b"c", 1)
+    writer.write(b"\x4b\x04\x00")?
+    writer.finish_entry(0x99aa_bbcc, 1)?
+    let central_at = writer.at
+    (central_at, writer.finish()?)
+}
+
+test "writes zip64 records where trrntzip and published files have them" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("big.zip")?
+        let file = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        let (central_at, size) = write_large(file)?
+
+        assert std.enc.hex_str(std.sys.Fs.read_exact_at(file, 0, 51)?) == joined([
+            "504b0304 2d00 0200 0800 00bc9821 44332211 ffffffff ffffffff 0100 1400 61",
+            "0100 1000 ffffffff00000000 0200000000000000",
+        ])
+        assert std.enc.hex_str(std.sys.Fs.read_exact_at(file, central_at, size - central_at - 22)?) == joined([
+            "504b0102 0000 2d00 0200 0800 00bc9821 44332211 02000000 ffffffff 0100 0c00 0000 0000 0000 00000000 00000000 61",
+            "0100 0800 ffffffff00000000",
+            "504b0102 0000 2d00 0200 0800 00bc9821 88776655 ffffffff ffffffff 0100 1400 0000 0000 0000 00000000 35000000 62",
+            "0100 1000 0800000001000000 ffffffff00000000",
+            "504b0102 0000 2d00 0200 0800 00bc9821 ccbbaa99 03000000 01000000 0100 0c00 0000 0000 0000 00000000 ffffffff 63",
+            "0100 0800 6700000001000000",
+            "504b0606 2c00000000000000 2d00 2d00 00000000 00000000 0300000000000000 0300000000000000",
+            "b900000000000000 8900000001000000",
+            "504b0607 00000000 4201000001000000 01000000",
+            "504b0506 0000 0000 0300 0300 b9000000 ffffffff 1600",
+        ])
+        let archive = Archive.read(file)?
+        assert [e.header for e in archive.entries] == [0, 53, 0x1_0000_0067]
+        assert [e.size for e in archive.entries] == [LIMIT32, LIMIT32 + 9, 1]
+    }
+}
+
+priv fn finish_sparse(packed: u64, size: u64) needs { std.sys.Env, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let dir = std.test.TempDir.new()?
+    defer std.test.TempDir.close_quiet(move dir)
+    let file = std.sys.Fs.open(dir.join("big.zip")?, .ReadWriteCreateNew)?
+    defer std.sys.Fs.close_quiet(move file)
+    let writer = Writer.new(file)
+    writer.start(b"a", size)
+    writer.at += packed
+    writer.finish_entry(0, size)?
+}
+
+test "refuses an entry that reaches 4 GiB only when compressed" {
+    provide { std.sys.Host } {
+        finish_sparse(LIMIT32 - 1, LIMIT32 - 1)?
+        finish_sparse(LIMIT32, LIMIT32)?
+        let refused = try { finish_sparse(LIMIT32, LIMIT32 - 1)?; false } catch {
+            Fault.PackedTooLarge => true,
+            e => fail e,
+        }
+        assert refused
+    }
+}
+
+test "refuses what trrntzip refuses" {
+    provide { std.sys.Host } {
+        let cases = [
+            ("dupe.zip", "\"abc\": the archive has more than one entry with this name"),
+            ("longername.zip", "an entry name is empty, too long or has a NUL byte"),
+            ("truncated.zip", "too small for a zip file (21 bytes)"),
+        ]
+        for (name, error) in cases {
+            let input = fixture(name)?
+            let got = converted(input)?
+            assert got.error == error
+            assert got.bytes == input
+        }
+    }
+}

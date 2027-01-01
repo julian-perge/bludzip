@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+namespace bludzip.zip
+
+priv struct Item {
+    name: Vec<u8>
+    data: Vec<u8>
+    method: u16 = 0
+    packed: Option<Vec<u8>> = .None
+    flags: u16 = 0
+    wide: bool = false
+}
+
+priv fn stored(name: str, data: str) -> Item { Item { name: std.bytes.of_str(name), data: std.bytes.of_str(data) } }
+priv fn deflated(name: str, move data: Vec<u8>) -> Item { Item { name: std.bytes.of_str(name), data, method: 8 } }
+
+priv fn sample(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let seed = 12_345u64
+    while out.len() < len {
+        seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+        out.push(('a' + (seed / 65_536 % 11).to_u8()))
+    }
+    out
+}
+
+priv fn archive_of(items: [Item], wide_end: bool = false) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let central: Vec<u8> = []
+    for item in items {
+        let packed = if item.packed is .Some(p) { p.clone() } else if item.method == 8 { std.compress.deflate.deflate(item.data) } else { item.data.clone() }
+        let crc = std.hash.crc32(item.data)
+        let at = out.len()
+        let deferred = item.flags & 8 != 0
+        out.push_u32_le(LOCAL_SIG)
+        out.push_u16_le(20)
+        push_fields(mut out, item, if deferred { 0 } else { crc }, if deferred { 0 } else { packed.len() }, if deferred { 0 } else { item.data.len() })
+        out.push_u16_le(if item.wide { 20 } else { 0 })
+        out.push_bytes(item.name)
+        if item.wide { push_zip64(mut out, [item.data.len(), packed.len()]) }
+        out.push_bytes(packed)
+        if deferred {
+            out.push_u32_le(0x0807_4b50)
+            out.push_u32_le(crc)
+            out.push_u32_le(packed.len().to_u32())
+            out.push_u32_le(item.data.len().to_u32())
+        }
+
+        central.push_u32_le(CENTRAL_SIG)
+        central.push_u16_le(0x31e)
+        central.push_u16_le(20)
+        push_fields(mut central, item, crc, packed.len(), item.data.len())
+        central.push_u16_le(if item.wide { 9 + 28 } else { 9 })
+        central.push_u16_le(3)
+        central.push_bytes([0u8; 8])
+        central.push_u32_le(if item.wide { 0xffff_ffff } else { at.to_u32() })
+        central.push_bytes(item.name)
+        central.push_bytes([0x55, 0x54, 5, 0, 3, 1, 2, 3, 4])
+        if item.wide { push_zip64(mut central, [item.data.len(), packed.len(), at]) }
+        central.push_bytes(b"abc")
+    }
+    let central_at = out.len()
+    out.push_bytes(central)
+    let end_at = out.len()
+    let count = items.len()
+    if wide_end {
+        out.push_u32_le(END64_SIG)
+        out.push_u64_le(44)
+        out.push_u32_le(0)
+        out.push_u64_le(0)
+        out.push_u64_le(count)
+        out.push_u64_le(count)
+        out.push_u64_le(central.len())
+        out.push_u64_le(central_at)
+        out.push_u32_le(LOCATOR64_SIG)
+        out.push_u32_le(0)
+        out.push_u64_le(end_at)
+        out.push_u32_le(1)
+    }
+    out.push_u32_le(END_SIG)
+    out.push_u32_le(0)
+    out.push_u16_le(if wide_end { 0xffff } else { count.to_u16() })
+    out.push_u16_le(if wide_end { 0xffff } else { count.to_u16() })
+    out.push_u32_le(if wide_end { 0xffff_ffff } else { central.len().to_u32() })
+    out.push_u32_le(if wide_end { 0xffff_ffff } else { central_at.to_u32() })
+    out.push_u16_le(0)
+    out
+}
+
+priv fn push_fields(mut out: Vec<u8>, item: Item, crc: u32, packed: u64, size: u64) {
+    out.push_u16_le(item.flags)
+    out.push_u16_le(item.method)
+    out.push_u32_le(0x5a21_6b2c)
+    out.push_u32_le(crc)
+    out.push_u32_le(if item.wide { 0xffff_ffff } else { packed.to_u32() })
+    out.push_u32_le(if item.wide { 0xffff_ffff } else { size.to_u32() })
+    out.push_u16_le(item.name.len().to_u16())
+}
+
+priv fn contents(input: [u8]) -> Vec<(Vec<u8>, Vec<u8>)> fails { Error, Fault, std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("in.zip", input.to_vec())?
+        let file = std.sys.Fs.open("in.zip", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let archive = Archive.read(file)?
+        let files: Vec<(Vec<u8>, Vec<u8>)> = []
+        for i in 0..archive.entries.len() {
+            files.push((archive.entries[i].name.clone(), read_entry(archive, file, i)?))
+        }
+        files
+    }
+}
+
+priv fn read_entry(archive: Archive, file: std.os.Fd, index: u64) -> Vec<u8> needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let reader = archive.open(file, index)?
+    let data: Vec<u8> = []
+    let chunk: Vec<u8> = []
+    reader.fill(mut chunk)?
+    while !chunk.is_empty() {
+        assert chunk.len() == CHUNK || data.len() + chunk.len() == archive.entries[index].size
+        data.push_bytes(chunk)
+        reader.fill(mut chunk)?
+    }
+    data
+}
+
+priv fn mixed() -> Vec<Item> {
+    [
+        stored("b.txt", "stored"),
+        deflated("a.txt", sample(300)),
+        Item { flags: 8, ..deflated("C/late.txt", sample(90)) },
+        Item { wide: true, ..deflated("C/wide.txt", sample(120)) },
+        stored("C/", ""),
+        stored("empty", ""),
+    ]
+}
+
+test "reads stored, deflated, deferred and zip64 entries of any size" {
+    for len in [1u64, 65_535, 65_536, 65_537, 400_000] {
+        for wide_end in [false, true] {
+            let data = sample(len)
+            let items = [
+                Item { method: 0, ..deflated("stored", data.clone()) },
+                deflated("deflated", data.clone()),
+                Item { flags: 8, ..deflated("deferred", data.clone()) },
+                Item { wide: true, ..deflated("wide", data.clone()) },
+                deflated("zeros", Vec.filled(len * 20, 0u8)),
+            ]
+            let got = converted(archive_of(items, wide_end))?
+            assert got.error == ""
+            let files = contents(got.bytes)?
+            assert files.len() == 5
+            for (name, text) in files {
+                if std.bytes.eq(name, b"zeros") { assert text == Vec.filled(len * 20, 0u8) } else { assert text == data }
+            }
+        }
+    }
+}
+
+test "a cut or a flipped bit gives an error or the same result" {
+    for wide_end in [false, true] {
+        let whole = archive_of(mixed(), wide_end)
+        let want = converted(whole)?
+        assert want.outcome == .Some(.Rewritten { entries: 5, bytes: 516 })
+        for len in 0..whole.len() {
+            let got = converted(whole[0..len])?
+            assert got.outcome.is_none()
+            assert got.bytes == whole[0..len].to_vec()
+        }
+        let refused = 0u64
+        for bit in 0..whole.len() * 8 {
+            let bad = whole.clone()
+            bad[bit / 8] = bad[bit / 8] ^ (1u8 << (bit % 8).to_u8())
+            let got = converted(bad)?
+            if got.outcome.is_none() {
+                refused += 1
+                assert got.bytes == bad
+            } else {
+                assert got.bytes == want.bytes
+            }
+        }
+        assert refused > whole.len() * 4
+    }
+}
+
+test "refuses damage that trrntzip reports as success" {
+    let short = Item { packed: .Some(std.compress.deflate.deflate(b"half")), ..deflated("f", b"half and half".to_vec()) }
+    let cut = Item { packed: .Some(b"ha".to_vec()), ..stored("f", "half") }
+    let bzip2 = Item { method: 12, ..stored("f", "BZh9") }
+    let nul = Item { name: b"a\x00b".to_vec(), ..stored("", "x") }
+    assert converted(archive_of([short]))?.error == "\"f\": CRC error"
+    assert converted(archive_of([cut]))?.error == "\"f\": its data ends too early"
+    assert converted(archive_of([bzip2]))?.error == "\"f\": compression method 12 is not supported"
+    assert converted(archive_of([nul]))?.error == "an entry name is empty, too long or has a NUL byte"
+
+    let inner = archive_of([stored("inner", "x")])
+    let outer = archive_of([Item { data: inner.clone(), ..stored("outer.zip", "") }])
+    let cut_outer = outer[0..LOCAL_LEN + 9 + inner.len()]
+    assert converted(cut_outer)?.error == "the archive does not start at the beginning of the file"
+
+    let uncounted = archive_of([stored("a", "x"), stored("b", "y")])
+    let wrapped_count = 65_537u64.to_u16()
+    uncounted.put_u16_le(uncounted.len() - END_LEN + 8, wrapped_count)
+    uncounted.put_u16_le(uncounted.len() - END_LEN + 10, wrapped_count)
+    assert converted(uncounted)?.error == "the central directory is corrupt"
+
+    let renamed = archive_of([stored("name", "x")])
+    renamed[LOCAL_LEN] = 'N'
+    assert converted(renamed)?.error == "\"name\": its local header does not match the central directory"
+}
+
+priv const UNLISTED: str = "it has data that belongs to no entry"
+
+priv fn directory_at(archive: [u8]) -> u64 { std.bytes.load_u32_le(archive, archive.len() - END_LEN + 16).to_u64() }
+
+priv fn insert_before_directory(archive: [u8], extra: [u8]) -> Vec<u8> {
+    let at = directory_at(archive)
+    let out = archive[..at].to_vec()
+    out.push_bytes(extra)
+    out.push_bytes(archive[at..])
+    out.put_u32_le(out.len() - END_LEN + 16, (at + extra.len()).to_u32())
+    out
+}
+
+priv fn append_with_shifted_offsets(front: [u8], archive: [u8]) -> Vec<u8> {
+    let out = front.to_vec()
+    out.push_bytes(archive)
+    out.put_u32_le(front.len() + directory_at(archive) + CENTRAL_LEN - 4, front.len().to_u32())
+    out.put_u32_le(out.len() - END_LEN + 16, (front.len() + directory_at(archive)).to_u32())
+    out
+}
+
+priv fn assert_refused(input: [u8], error: str) fails { std.sys.IoError } {
+    let got = converted(input)?
+    assert got.error == error
+    assert got.bytes == input.to_vec()
+}
+
+test "refuses data in an entry that claims to be empty" {
+    let real = std.compress.deflate.deflate(b"real data")
+    for flags in [0u16, 8] {
+        let item = Item { packed: .Some(real.clone()), flags, ..deflated("f", []) }
+        assert_refused(archive_of([item]), "\"f\": its compressed data is corrupt")?
+    }
+    let secret = Item { packed: .Some(Vec.filled(12, 7u8)), flags: 1, ..stored("f", "") }
+    assert_refused(archive_of([secret]), "\"f\": it is encrypted")?
+}
+
+test "accepts every form of an empty entry" {
+    let want = converted(archive_of([stored("f", "")]))?
+    assert want.outcome == .Some(.Rewritten { entries: 1, bytes: 0 })
+    let forms: [[u8]; 3] = [[], [3, 0], [1, 0, 0, 0xff, 0xff]]
+    for packed in forms {
+        for flags in [0u16, 8] {
+            let item = Item { packed: .Some(packed.to_vec()), flags, ..deflated("f", []) }
+            assert converted(archive_of([item]))?.bytes == want.bytes
+        }
+    }
+}
+
+test "refuses entry data that is longer than its size" {
+    for text in ["", "half"] {
+        let stored_more = Item { packed: .Some(b"half and half".to_vec()), ..stored("f", text) }
+        assert_refused(archive_of([stored_more]), "\"f\": it is stored, but takes more bytes than its size")?
+    }
+    let stream_more = Item { packed: .Some(std.compress.deflate.deflate(b"half and half")), ..deflated("f", b"half".to_vec()) }
+    assert_refused(archive_of([stream_more]), "\"f\": its compressed data is corrupt")?
+    for text in ["", "half"] {
+        let data = std.bytes.of_str(text)
+        let crc_and_size: Vec<u8> = []
+        crc_and_size.push_u32_le(std.hash.crc32(data))
+        crc_and_size.push_u32_le(data.len().to_u32())
+        let many_zeros = Vec.filled(70_000, 0u8)
+        for extra in [crc_and_size.view_of(), b"\x00", many_zeros, b"more"] {
+            let packed = std.compress.deflate.deflate(data)
+            packed.push_bytes(extra)
+            let got = converted(archive_of([Item { packed: .Some(packed), ..deflated("f", data.clone()) }]))?
+            assert got.outcome.is_none()
+        }
+    }
+}
+
+test "refuses to drop a directory entry with data" {
+    assert_refused(archive_of([stored("a/", "data"), stored("a/b", "x")]), "\"a/\": it is a directory, but has data")?
+    let hidden = Item { packed: .Some(std.compress.deflate.deflate(b"data")), ..deflated("a/", []) }
+    assert_refused(archive_of([hidden, stored("a/b", "x")]), "\"a/\": its compressed data is corrupt")?
+    let damaged = archive_of([stored("a/", ""), stored("a/b", "x")])
+    damaged[LOCAL_LEN] = 'A'
+    assert_refused(damaged, "\"a/\": its local header does not match the central directory")?
+
+    let kept = converted(archive_of([stored("a/", "data")]))?
+    assert contents(kept.bytes)? == [(b"a/".to_vec(), b"data".to_vec())]
+}
+
+test "refuses data that the directory does not list" {
+    let other = archive_of([stored("b", "y")])
+    let other_entry = other[..directory_at(other)]
+    for listed in [archive_of([]), archive_of([stored("a", "x")]), archive_of([stored("empty", "")])] {
+        for extra in [other_entry, b"PK\x03\x04", b"PK"] {
+            assert_refused(insert_before_directory(listed, extra), UNLISTED)?
+        }
+        let longer = listed.clone()
+        longer.push_bytes(other_entry)
+        assert_refused(longer, UNLISTED)?
+    }
+    assert_refused(append_with_shifted_offsets(archive_of([stored("a", "x")]), other), UNLISTED)?
+    let behind_zip64 = append_with_shifted_offsets(archive_of([stored("a", "x")], true), other)
+    assert_refused(behind_zip64, "the central directory is corrupt")?
+}
+
+test "accepts every form of a data descriptor, if it is right" {
+    let data = sample(300)
+    let packed = std.compress.deflate.deflate(data)
+    let plain = archive_of([deflated("f", data.clone())])
+    let want = converted(plain)?
+    for signature in ["", "PK\x07\x08"] {
+        for wide in [false, true] {
+            let descriptor = std.bytes.of_str(signature)
+            descriptor.push_u32_le(std.hash.crc32(data))
+            for n in [packed.len(), data.len()] {
+                if wide { descriptor.push_u64_le(n) } else { descriptor.push_u32_le(n.to_u32()) }
+            }
+            assert converted(insert_before_directory(plain, descriptor))?.bytes == want.bytes
+            descriptor[descriptor.len() - 1] = 9
+            assert_refused(insert_before_directory(plain, descriptor), UNLISTED)?
+        }
+    }
+}
+
+test "counts more than 65,535 entries, but not exactly that many" {
+    let items = [stored("$i", "") for i in 0..65_536u64]
+    let got = converted(archive_of(items, true))?
+    assert got.outcome == .Some(.Rewritten { entries: 65_536, bytes: 0 })
+    assert converted(got.bytes)?.outcome == .Some(.AlreadyTorrentZip)
+    let _ = items.pop()?
+    assert converted(archive_of(items, true))?.error == "trrntzip cannot read an archive with exactly 65,535 entries"
+}
+
+test "refuses encrypted data and repeated empty directories" {
+    let item = Item { flags: 1, ..stored("secret", "cipher") }
+    assert converted(archive_of([item]))?.error == "\"secret\": it is encrypted"
+    let twice = archive_of([stored("A/", ""), stored("A/", "")])
+    assert converted(twice)?.error == "\"A/\": the archive has more than one entry with this name"
+}
+
+test "refuses offsets and counts that overflow" {
+    let base = archive_of([Item { wide: true, ..stored("f", "data") }], true)
+    let end64 = base.len() - END_LEN - LOCATOR64_LEN - END64_LEN
+    let (entry_size, entry_packed, entry_header) = (end64 - 27, end64 - 19, end64 - 11)
+    let (count_here, count, directory_size, directory_at) = (end64 + 24, end64 + 32, end64 + 40, end64 + 48)
+    let end64_at = end64 + END64_LEN + 8
+    for at in [entry_size, entry_packed, entry_header, count_here, count, directory_size, directory_at, end64_at] {
+        for value in [std.u64.MAX, std.u64.MAX - 30, 1u64 << 63, 1u64 << 32, base.len(), base.len() - 1] {
+            let bad = base.clone()
+            bad.put_u64_le(at, value)
+            if at == count_here { bad.put_u64_le(count, value) }
+            assert converted(bad)?.outcome.is_none()
+        }
+    }
+}
