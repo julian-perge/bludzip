@@ -150,6 +150,21 @@ test "refuses offsets and sizes in the start header that overflow" {
     }
 }
 
+test "refuses more files, folders and parts of folders than the limit" {
+    let filler = Vec.filled(MAX_ITEMS + 100, 0u8)
+    let files: Vec<u8> = [HEADER.to_u8(), FILES.to_u8()]
+    let folders: Vec<u8> = [HEADER.to_u8(), MAIN_STREAMS.to_u8(), UNPACK_INFO.to_u8(), FOLDER.to_u8()]
+    let parts: Vec<u8> = [HEADER.to_u8(), MAIN_STREAMS.to_u8(), PACK_INFO.to_u8(), 0, 1, SIZE.to_u8(), 0, END.to_u8(), UNPACK_INFO.to_u8(), FOLDER.to_u8(), 1, 0]
+    parts.push_bytes(COPY_CODER)
+    parts.push_bytes([UNPACK_SIZE.to_u8(), 0, END.to_u8(), SUBSTREAMS_INFO.to_u8(), SUBSTREAM_COUNT.to_u8()])
+    for start in [files, folders, parts] {
+        let header = start.clone()
+        push_number(mut header, MAX_ITEMS + 1)
+        header.push_bytes(filler)
+        assert converted(sealed(Parts { packed: [], header }))?.error == "it has more than 1000000 files or streams, which bludzip does not support"
+    }
+}
+
 test "refuses a large header before it makes room for it" {
     // The packed header claims one byte more than the limit.
     let inner = Parts { packed: [], header: [] }

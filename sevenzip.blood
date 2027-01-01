@@ -9,7 +9,8 @@
 /// refuses these archives, and the message names the reason:
 /// - encryption, any filter such as BCJ2 or Delta, and any other method
 /// - one part of a split archive, and an archive behind other data, such as an installer
-/// - a header of more than 64 MiB, or one that has parts in other streams
+/// - a header of more than 64 MiB, one with more than 1,000,000 files, or one that has parts in other
+///   streams
 /// - symbolic links, devices, pipes, sockets and the anti-items of an update archive
 /// - a file without a CRC32, because nothing could show that its data is right
 /// - two files with the same name, and a name that is empty, no valid UTF-16, or too long for trrntzip
@@ -280,7 +281,7 @@ priv fn check_data(
     try {
         let found = bludzip.zip.Archive.read(file)?
         // The names have no directories any more when the user wanted that, so both answers agree.
-        if !describes(found, entries, false) { fail Error.BadZip { zip: zip.clone() } }
+        if !describes(found, entries, false) || !found.has_canonical_headers(file)? { fail Error.BadZip { zip: zip.clone() } }
         let data: Vec<u8> = []
         let ends: Vec<u64> = []
         for i in 0..entries.len() {

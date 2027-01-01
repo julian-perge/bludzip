@@ -88,7 +88,7 @@ In folders, bludzip takes `.7z` files only with `-7`. When you name a symbolic l
 With `-r`, bludzip removes each `.7z` file after these steps:
 
 1. It flushes the zip file to the disk, and opens every entry again. The operating system can answer these reads from its memory.
-2. It unpacks every entry, and compares its name, size and CRC32 with the header of the `.7z` file. It does this also when the zip file was there before.
+2. It unpacks every entry, and compares its name, size and CRC32 with the header of the `.7z` file. It also compares every header in the zip file with the one that it would write. It does all this also when the zip file was there before.
 3. It checks that no other program changed the `.7z` file in the meantime.
 
 When a step fails, the `.7z` file stays. `-r` refuses symbolic links, and archives with bytes that belong to no file. It never removes a `.zip` file. The zip file does not have the times and attributes that a `.7z` file stores, so keep the `.7z` file when you need them.
@@ -99,9 +99,9 @@ bludzip reads data that is stored or compressed with LZMA or LZMA2. It refuses t
 - filters, such as BCJ2, ARM64 or Delta. 7-Zip adds one by itself when it packs programs, such as `.exe` files.
 - split archives, and installers that have an archive inside
 - symbolic links in the archive, and files without a CRC32
-- a dictionary of more than 1 GiB, or a header of more than 64 MiB
+- a dictionary of more than 1 GiB, a header of more than 64 MiB, or more than 1,000,000 files
 
-The memory for one archive is the size of its dictionary and a few MiB more, whatever the size of the files is. With a 64 MiB dictionary, an archive of 250 MB of data took 66 MiB. When the files are in another order than in the zip file, bludzip needs disk space for a second temporary file, which is at most as large as the zip file.
+The memory for one archive is the size of its dictionary and a few MiB more, whatever the size of the files is. With a 64 MiB dictionary, an archive of 250 MB of data took 66 MiB. Very many files take more: 100,000 of them add about 40 MiB. When the files are in another order than in the zip file, bludzip needs disk space for a second temporary file, which is at most as large as the zip file.
 
 ## Speed
 

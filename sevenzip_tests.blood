@@ -514,6 +514,39 @@ test "removes the archive after a check of every entry" {
     }
 }
 
+test "does not remove the archive when any byte of its zip file is wrong" {
+    let input = sealed(parts_of(mixed()))
+    let want = expected(mixed())?
+    provide { bludzip.Owners.InMemory, std.sys.MemFs } {
+        let accepted = 0u64
+        for at in 0..want.len() {
+            for mask in [0x01u8, 0x80] {
+                let damaged = want.clone()
+                damaged[at] = damaged[at] ^ mask
+                std.sys.Fs.write("in.7z", input)?
+                std.sys.Fs.write("in.zip", damaged)?
+                if message_of_convert(remove: true)? != ALREADY {
+                    assert std.sys.Fs.read("in.7z")? == input
+                    continue
+                }
+                // Only the last byte of a deflate stream has bits that mean nothing. The data is
+                // right then, and a new conversion gives the right bytes.
+                accepted += 1
+                let _ = bludzip.zip.convert("in.zip", .{ force: true }, { _ => }, || false)?
+                assert std.sys.Fs.read("in.zip")? == want
+            }
+        }
+        assert accepted <= mixed().len()
+        std.sys.Fs.write("in.7z", input)?
+        for extra in [0u8, 1] {
+            let longer = want.clone()
+            longer.push(extra)
+            std.sys.Fs.write("in.zip", longer)?
+            assert message_of_convert(remove: true)? != ALREADY
+        }
+    }
+}
+
 test "does not remove an archive with bytes that belong to nothing" {
     let parts = parts_of(mixed())
     let appended = sealed(parts)

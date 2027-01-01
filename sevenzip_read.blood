@@ -5,6 +5,9 @@ namespace bludzip.sevenzip
 /// The limit for the header, packed and unpacked.
 pub const MAX_HEADER: u64 = 64 << 20
 priv const MAX_PACKED_HEADERS: u64 = 4
+/// The limit for the files, and for the streams. A few bytes of a packed header can stand for
+/// millions of them, and each one takes memory.
+pub const MAX_ITEMS: u64 = 1_000_000
 
 priv const SIGNATURE: [u8; 6] = [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]
 priv const START_LEN: u64 = 32
@@ -194,7 +197,12 @@ priv fn number(mut r: std.bytes.Reader) -> u64 fails { Error } {
 priv fn count(mut r: std.bytes.Reader) -> u64 fails { Error } {
     let n = number(mut r)?
     if n > r.remaining() { fail Error.BadHeader }
+    require_few(n)?
     n
+}
+
+priv fn require_few(n: u64) fails { Error } {
+    if n > MAX_ITEMS { fail Error.Unsupported { what: "more than $MAX_ITEMS files or streams" } }
 }
 
 priv fn expect(mut r: std.bytes.Reader, id: u64) fails { Error } {
@@ -392,6 +400,7 @@ priv fn read_parts(mut r: std.bytes.Reader, folders: [Folder], folder_crcs: [Opt
             len = count(mut r)?
             total += len
             if total > folders.len() + r.remaining() { fail Error.BadHeader }
+            require_few(total)?
         }
         id = number(mut r)?
     }
