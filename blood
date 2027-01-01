@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 julian-perge
+#
 # Runs the Blood version that package.blood pins, apart from any other Blood on
 # this computer. BLUDZIP_BLOOD_ROOT overrides the folder it is installed in.
 set -eu
