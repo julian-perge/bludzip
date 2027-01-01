@@ -116,6 +116,8 @@ pub fn convert(
     let target = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .ReadWriteCreateNew, mode)?
     defer std.sys.Fs.close_quiet(move target)
     errdefer discard(temp)
+    // The umask can take bits away. Like trrntzip, go on when the file system cannot give them back.
+    let _ = try std.sys.set_file_mode(target, mode)
 
     let writer = Writer.new(target)
     let bytes = 0u64

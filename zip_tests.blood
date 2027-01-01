@@ -60,6 +60,25 @@ test "writes the bytes of trrntzip" {
     }
 }
 
+test "keeps the permissions of the file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("in.zip")?
+        let all_write = 0x1b6u32
+        let owner_only = 0x180u32
+        for mode in [all_write, owner_only] {
+            std.sys.Fs.write(path, fixture("small.zip")?)?
+            let file = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move file)
+            std.sys.set_file_mode(file, mode)?
+            let _ = convert(path, .{}, { _ => })?
+            assert std.sys.Fs.read(path)? == fixture("small.tzip")?
+            assert std.sys.Fs.stat(path)?.mode.to_u32() & 0xfff == mode
+        }
+    }
+}
+
 test "leaves a valid TorrentZip file alone" {
     provide { std.sys.Host } {
         for name in ["empty.tzip", "small.tzip", "small-modified.tzip", "directories-2.tzip", "sort-sorted-dupes.tzip"] {
