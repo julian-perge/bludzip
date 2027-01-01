@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+//
+// Ported to Blood from deflate.c of zlib 1.3.2, and changed on the way. The notice of zlib:
+//
+// Copyright (C) 1995-2026 Jean-loup Gailly and Mark Adler
+//
+// This software is provided 'as-is', without any express or implied
+// warranty.  In no event will the authors be held liable for any damages
+// arising from the use of this software.
+//
+// Permission is granted to anyone to use this software for any purpose,
+// including commercial applications, and to alter it and redistribute it
+// freely, subject to the following restrictions:
+//
+// 1. The origin of this software must not be misrepresented; you must not
+//    claim that you wrote the original software. If you use this software
+//    in a product, an acknowledgment in the product documentation would be
+//    appreciated but is not required.
+// 2. Altered source versions must be plainly marked as such, and must not be
+//    misrepresented as being the original software.
+// 3. This notice may not be removed or altered from any source distribution.
+//
+// Jean-loup Gailly        Mark Adler
+// jloup@gzip.org          madler@alumni.caltech.edu
+
+/// A raw deflate encoder that writes the same bytes as zlib at level 9, with a window of 32 KiB,
+/// memLevel 8 and the default strategy. A TorrentZip file holds exactly those bytes.
+///
+/// zlib's own output can depend on how the caller splits the input. It moves its window when it
+/// runs short of input, and a match at the largest distance is lost when that happens early.
+/// trrntzip passes 64 KiB at a time, which always fills the window first. This encoder waits for a
+/// full window, so it writes those bytes for every split.
+namespace bludzip.deflate
+
+priv const WINDOW: u64 = 32_768
+priv const BUFFER: u64 = 2 * WINDOW
+
+priv const MIN_MATCH: u64 = 3
+priv const MAX_MATCH: u64 = 258
+
+/// With less input than this ahead, zlib asks for more before it looks for a match.
+priv const MIN_LOOKAHEAD: u64 = MAX_MATCH + MIN_MATCH + 1
+priv const MAX_DISTANCE: u64 = WINDOW - MIN_LOOKAHEAD
+priv const MAX_DISTANCE_OF_MIN_MATCH: u64 = 4_096
+
+priv const SEARCH_DEPTH: u64 = 4_096
+priv const SEARCH_DEPTH_AFTER_GOOD_MATCH: u64 = 1_024
+priv const GOOD_MATCH: u64 = 32
+
+/// Room for loads of 8 bytes that start inside the longest match.
+priv const LOAD_PADDING: u64 = MAX_MATCH + 8
+
+@derive(Copy)
+priv struct Match { length: u64, start: u64 }
+
+/// The state of the byte before `Encoder.at`. zlib encodes it only after it has searched at the
+/// next byte, because a longer match there wins.
+@derive(Copy)
+priv enum PreviousByte { Encoded, Literal, Match(Match) }
+
+pub struct Encoder {
+    priv buffer: Vec<u8>
+    priv filled: u64 = 0
+    priv at: u64 = 0
+    priv previous: PreviousByte = .Encoded
+
+    /// Position 0 means none, so nothing matches the first byte of the buffer.
+    priv newest_by_hash: Vec<u16>
+    priv older_by_position: Vec<u16>
+
+    priv block: Block
+    /// `.None` when the start of the block has left the buffer.
+    priv block_start: Option<u64> = .Some(0)
+}
+
+pub fn Encoder.new() -> Encoder {
+    Encoder {
+        buffer: Vec.filled(BUFFER + LOAD_PADDING, 0),
+        newest_by_hash: Vec.filled(WINDOW, 0),
+        older_by_position: Vec.filled(WINDOW, 0),
+        block: Block.new(),
+    }
+}
+
+/// Appends the compressed bytes that are ready to `out`.
+pub fn Encoder.write(mut e: Encoder, input: [u8], mut out: Vec<u8>) {
+    let from: u64 = 0
+    while from < input.len() {
+        let count = std.num.min(input.len() - from, BUFFER - e.filled)
+        e.buffer.copy_from_slice(e.filled, input, from, count)
+        from += count
+        e.filled += count
+        if e.filled == BUFFER {
+            encode_at_least_to(mut e, BUFFER - MIN_LOOKAHEAD + 1, mut out)
+            slide(mut e)
+        }
+    }
+}
+
+/// Ends the stream. The next `write` starts a new one.
+pub fn Encoder.finish(mut e: Encoder, mut out: Vec<u8>) {
+    // zlib moves its window once more when the input ends past this point.
+    encode_at_least_to(mut e, std.num.min(e.filled, WINDOW + MAX_DISTANCE), mut out)
+    if e.at >= WINDOW + MAX_DISTANCE { slide(mut e) }
+    encode_at_least_to(mut e, e.filled, mut out)
+    if !(e.previous is .Encoded) { e.block.add_literal(e.buffer[e.at - 1]) }
+    end_block(mut e, true, mut out)
+
+    e.filled = 0
+    e.at = 0
+    e.previous = .Encoded
+    e.block_start = .Some(0)
+    for position in mut e.newest_by_hash { position = 0 }
+}
+
+priv fn slide(mut e: Encoder) {
+    e.buffer.copy_within(0, WINDOW, e.filled - WINDOW)
+    e.filled -= WINDOW
+    e.at -= WINDOW
+    if e.previous is .Match(held) { e.previous = .Match(Match { start: held.start.saturating_sub(WINDOW), ..held }) }
+    if e.block_start is .Some(start) { e.block_start = if start >= WINDOW { .Some(start - WINDOW) } else { .None } }
+    for position in mut e.newest_by_hash { position = slid(position) }
+    for position in mut e.older_by_position { position = slid(position) }
+}
+
+@inline
+priv fn slid(position: u16) -> u16 { if position >= 32_768 { position - 32_768 } else { 0 } }
+
+priv fn end_block(mut e: Encoder, last: bool, mut out: Vec<u8>) {
+    let input: Option<[u8]> = if e.block_start is .Some(start) { .Some(e.buffer[start..e.at]) } else { .None }
+    e.block.write(input, last, mut out)
+    e.block_start = .Some(e.at)
+}
+
+@overflow(wrap)
+priv fn encode_at_least_to(mut e: Encoder, end: u64, mut out: Vec<u8>) {
+    while e.at < end {
+        let ahead = e.filled - e.at
+        let held_length = if e.previous is .Match(held) { held.length } else { MIN_MATCH - 1 }
+        let longer: Option<Match> = .None
+        if ahead >= MIN_MATCH {
+            let newest = replace_newest(mut e, e.at)
+            if newest != 0 && e.at - newest <= MAX_DISTANCE && held_length < std.num.min(MAX_MATCH, ahead) {
+                longer = longest_match(e.buffer, e.older_by_position, e.at, newest, held_length, ahead)
+                if longer is .Some(m) && m.length == MIN_MATCH && e.at - m.start > MAX_DISTANCE_OF_MIN_MATCH { longer = .None }
+            }
+        }
+        if e.previous is .Match(held) && longer.is_none() {
+            let held_at = e.at - 1
+            e.block.add_match(held_at - held.start, held.length)
+            let next = held_at + held.length
+            for at in e.at + 1..std.num.min(next, e.filled - MIN_MATCH + 1) { let _ = replace_newest(mut e, at) }
+            e.at = next
+            e.previous = .Encoded
+            if e.block.is_full() { end_block(mut e, false, mut out) }
+        } else {
+            if !(e.previous is .Encoded) {
+                e.block.add_literal(e.buffer[e.at - 1])
+                if e.block.is_full() { end_block(mut e, false, mut out) }
+            }
+            e.previous = if longer is .Some(m) { .Match(m) } else { .Literal }
+            e.at += 1
+        }
+    }
+}
+
+/// Makes `at` the newest position with its hash and returns the one before it.
+@inline
+@overflow(wrap)
+priv fn replace_newest(mut e: Encoder, at: u64) -> u64 {
+    // zlib's hash of 3 bytes. Positions that share a hash count towards the search depth, so
+    // another hash would give other bytes.
+    let next = std.bytes.load_u32_le(e.buffer, at).to_u64()
+    let hash = ((next << 10) & 0x7c00) ^ ((next >> 3) & 0x1fe0) ^ ((next >> 16) & 0xff)
+    let before = e.newest_by_hash[hash]
+    e.older_by_position[at & (WINDOW - 1)] = before
+    e.newest_by_hash[hash] = at.to_u16()
+    before.to_u64()
+}
+
+@overflow(wrap)
+priv fn longest_match(buffer: [u8], older_by_position: [u16], at: u64, newest: u64, longer_than: u64, ahead: u64) -> Option<Match>
+    requires buffer.len() == BUFFER + LOAD_PADDING && older_by_position.len() == WINDOW && at < BUFFER && newest < BUFFER && longer_than < MAX_MATCH
+{
+    let limit = at.saturating_sub(MAX_DISTANCE)
+    let enough = std.num.min(MAX_MATCH, ahead)
+    let depth = if longer_than >= GOOD_MATCH { SEARCH_DEPTH_AFTER_GOOD_MATCH } else { SEARCH_DEPTH }
+    let longest: Option<Match> = .None
+    let length = longer_than
+    let ending = Ending.of_match(buffer, at, length + 1)
+    let start = newest
+    while true {
+        if ending.is_in_match(buffer, start) {
+            let equal = equal_bytes(buffer, at, start, enough)
+            if equal > length {
+                length = equal
+                longest = .Some(Match { length, start })
+                if length == enough { break }
+                ending = Ending.of_match(buffer, at, length + 1)
+            }
+        }
+        start = older_by_position[start & (WINDOW - 1)].to_u64()
+        depth -= 1
+        // As in zlib, only the newest position may be exactly at the limit.
+        if start <= limit || depth == 0 { break }
+    }
+    longest
+}
+
+/// The last 4 bytes of a match, or all 3 of the shortest one. Most positions fail this check, which
+/// saves a full comparison.
+@derive(Copy)
+priv struct Ending { offset: u64, mask: u32, bytes: u32 }
+
+@inline
+@overflow(wrap)
+priv fn Ending.of_match(buffer: [u8], at: u64, length: u64) -> Ending {
+    let mask: u32 = if length == MIN_MATCH { 0xff_ffff } else { 0xffff_ffff }
+    let offset = length.saturating_sub(4)
+    Ending { offset, mask, bytes: std.bytes.load_u32_le(buffer, at + offset) & mask }
+}
+
+@inline
+@overflow(wrap)
+priv fn Ending.is_in_match(ending: Ending, buffer: [u8], start: u64) -> bool {
+    std.bytes.load_u32_le(buffer, start + ending.offset) & ending.mask == ending.bytes
+}
+
+@inline
+@overflow(wrap)
+priv fn equal_bytes(buffer: [u8], a: u64, b: u64, most: u64) -> u64 {
+    let count: u64 = 0
+    while count < most {
+        let differ = std.bytes.load_u64_le(buffer, a + count) ^ std.bytes.load_u64_le(buffer, b + count)
+        if differ != 0 { return std.num.min(count + differ.trailing_zeros() / 8, most) }
+        count += 8
+    }
+    most
+}

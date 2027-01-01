@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+
+/// Each expected hash is the SHA-256 of what zlib 1.3.2 writes for the same inputs, through
+/// `deflateInit2(&s, 9, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY)` with writes of 64 KiB. zlib 1.2.12
+/// of macOS writes the same bytes. A hash over more than one input covers the joined outputs.
+namespace bludzip.deflate
+
+priv fn c_rand(mut state: u64, below: u64) -> u64 {
+    state = (state * 1_103_515_245 + 12_345) & 0x7fff_ffff
+    (state >> 16) % below
+}
+
+priv fn zeros(size: u64) -> Vec<u8> { Vec.filled(size, 0) }
+
+priv fn noise(size: u64, symbols: u64, seed: u64) -> Vec<u8> {
+    let state = seed
+    [c_rand(mut state, symbols).to_u8() for _ in 0..size]
+}
+
+priv fn text(size: u64, seed: u64) -> Vec<u8> {
+    let words = ["the", "of", "and", "window", "match", "a", "literal", "distance", "block", "to", "in", "is", "length", "that", "zip"]
+    let state = seed
+    let bytes: Vec<u8> = []
+    while bytes.len() < size {
+        bytes.push_bytes(words[c_rand(mut state, words.len())])
+        bytes.push(if c_rand(mut state, 12) == 0 { '\n' } else { ' ' })
+    }
+    bytes.truncate(size)
+    bytes
+}
+
+priv fn repeat(size: u64, distance: u64) -> Vec<u8> {
+    let bytes = noise(size, 256, distance)
+    let state = distance
+    for at in distance..size {
+        if c_rand(mut state, 700) > 0 { bytes[at] = bytes[at - distance] }
+    }
+    bytes
+}
+
+priv fn counts_for_codes_over_15_bits(size: u64) -> Vec<u8> {
+    let state = size
+    let bytes: Vec<u8> = []
+    while bytes.len() < size {
+        let left = c_rand(mut state, 28_656)
+        let count: u64 = 1
+        let next: u64 = 1
+        let symbol: u8 = 0
+        while left >= count {
+            left -= count
+            let sum = count + next
+            count = next
+            next = sum
+            symbol += 1
+        }
+        bytes.push(symbol)
+    }
+    bytes
+}
+
+priv fn mixture(size: u64, seed: u64) -> Vec<u8> {
+    let state = seed
+    let bytes: Vec<u8> = noise(300, 256, seed)
+    while bytes.len() < size {
+        let piece = [1u64, 3, 20, 300, 4_000][c_rand(mut state, 5)]
+        match c_rand(mut state, 8) {
+            0 => bytes.push_bytes(noise(piece, 256, state))
+            1 => bytes.push_bytes(noise(piece * 8, 5, state))
+            2 => bytes.push_bytes(text(piece * 4, state))
+            3 => bytes.push_bytes(zeros(piece * 2))
+            _ => {
+                let farthest: u64 = 2 << c_rand(mut state, 15)
+                let distance = c_rand(mut state, std.num.min(bytes.len(), farthest)) + 1
+                let length = c_rand(mut state, 270) + 3
+                for _ in 0..length { bytes.push(bytes[bytes.len() - distance]) }
+            }
+        }
+    }
+    bytes.truncate(size)
+    bytes
+}
+
+priv fn one_distance(seed: u64) -> Vec<u8> {
+    let distance = seed % 4 + 1
+    let bytes = noise(160, 32, seed)
+    for _ in 0..60u64 { bytes.push(bytes[bytes.len() - distance]) }
+    bytes
+}
+
+priv fn short_copies(distance: u64) -> Vec<u8> {
+    let bytes = noise(20_000, 128, distance)
+    for at in distance..bytes.len() {
+        if at % 50 < 3 { bytes[at] = bytes[at - distance] }
+    }
+    bytes
+}
+
+priv fn deep_match(same_hash_between: u64, length_one_byte_earlier: u64) -> Vec<u8> {
+    let long = std.slice.to_vec(b"abc")
+    long.push_bytes(noise(40, 128, 5))
+    let bytes = long.clone()
+    bytes.push_bytes(long)
+    let state: u64 = 3
+    for _ in 0..same_hash_between {
+        bytes.push_bytes(b"abc")
+        for _ in 0..4 { bytes.push(c_rand(mut state, 128).to_u8()) }
+    }
+    if length_one_byte_earlier > 0 {
+        bytes.push('q')
+        bytes.push_bytes(long[0..length_one_byte_earlier - 1])
+        bytes.push(0)
+    }
+    bytes.push('q')
+    bytes.push_bytes(long)
+    bytes
+}
+
+/// Noise with a copy from 32,506 bytes back, the largest distance, at the first two places where
+/// zlib can move its window.
+priv fn copy_at_window_move(size: u64) -> Vec<u8> {
+    let bytes = noise(140_000, 128, 3)
+    for at in 65_274..65_294u64 {
+        bytes[at] = bytes[at - 32_506]
+        bytes[at + 32_768] = bytes[at + 32_768 - 32_506]
+    }
+    bytes.truncate(size)
+    bytes
+}
+
+priv fn encode(mut encoder: Encoder, input: [u8], split: u64, mut out: Vec<u8>) {
+    let at: u64 = 0
+    while at < input.len() {
+        let end = std.num.min(at + split, input.len())
+        encoder.write(input[at..end], mut out)
+        at = end
+    }
+    encoder.finish(mut out)
+}
+
+priv fn hash(inputs: Vec<Vec<u8>>) -> str {
+    let encoder = Encoder.new()
+    let out: Vec<u8> = []
+    for input in inputs { encode(mut encoder, input, 65_536, mut out) }
+    std.enc.hex_32(std.crypto.sha256(out))
+}
+
+test "encodes inputs of 0 to 300 bytes like zlib" {
+    assert hash([noise(size, 256, size) for size in 0..=300u64]) == "feea48595997114b98fa090cb2e82807b43be696c3ad2fac24ad04f8a8fda00e"
+    assert hash([text(size, size) for size in 0..=300u64]) == "c2327c12cf5ff22afa446a3e4cc5588fea8b6721302ac0b9d8cf6ea6c4635b09"
+    assert hash([zeros(size) for size in 0..=300u64]) == "731092e25668460465e0ed0f675d32d3c792e5e1a0c1f8d85ff02c342737c375"
+}
+
+test "encodes inputs around one to four times 32 KiB like zlib" {
+    let sizes: Vec<u64> = []
+    for windows in 1..=4i64 {
+        for off in [-263i64, -262, -261, -1, 0, 1, 3, 262] { sizes.push((windows * 32_768 + off).to_u64()) }
+    }
+    assert hash([text(size, size) for size in sizes]) == "3e95015ab0e6d24a80cdf8f1d73a8d509e06a929fe0a4686487d1d19f4849eb1"
+    assert hash([mixture(size, size) for size in sizes]) == "bd4e9f72a61c812354dd20ce011e3cde297f5dc874ba8f63706ee15c665163cb"
+}
+
+test "encodes zeros, noise and text like zlib" {
+    assert hash([zeros(1_000_000)]) == "85305c5fa1217901cfacc033a1464696d4f7aa2abd573c190e5352b02e514d98"
+    assert hash([noise(200_000, 256, 1)]) == "d1f630e93a77297a6617a4108a77823aa8b162b2ce08953aa3ffccad3f317f2e"
+    assert hash([noise(200_000, 2, 1)]) == "ef66a0a69bdb70fe3394f1fe34d056e5f941d0552402b74563b66b1ce7f0b9fe"
+    assert hash([text(300_000, 1)]) == "ecbf79f9bcd5927fc7d4a4bfa2212bdd376f6b6e383f4cb1c71b4e74b261340a"
+}
+
+test "encodes repeats at the limits of distance like zlib" {
+    let far = [32_504u64, 32_505, 32_506, 32_507, 32_767, 32_768, 32_769]
+    assert hash([repeat(100_000, distance) for distance in far]) == "e423665a08ea91090c9202606a36e5a1afb779a767792ebec580b8ffff4ee6ca"
+    assert hash([short_copies(distance) for distance in [4_095u64, 4_096, 4_097]]) == "f1b979e652dcd1f2a2e6a1affa91b6a37a117c7e304362cc224415586a560bf8"
+    assert hash([repeat(3_000, distance) for distance in 1..=40u64]) == "19f8660862791f60f5e50efbf93f459b1cc31017b111efdc1e9b2cd619b39326"
+}
+
+test "gives up a search after as many positions as zlib" {
+    assert hash([deep_match(between, 0) for between in 4_088..=4_100u64]) == "1d510ed69afeaca8035300294eff8c7271593f651508b25e32fc478590a097c4"
+    assert hash([deep_match(between, 31) for between in 1_016..=1_028u64]) == "55d8c73362e0e7ef56ca67b888c6399f63325538070d9a7bc141b1c2eacbb67d"
+    assert hash([deep_match(between, 32) for between in 1_016..=1_028u64]) == "058fb557279d9e08bc79c2713f28099d3c70b55627440218db9daeba5ba42796"
+}
+
+test "encodes blocks with one distance symbol like zlib" {
+    assert hash([one_distance(seed) for seed in 1..=40u64]) == "a14e846f5bf1fd6cd05864422372ad79e3420f04e832fbd62bf4bf39cd43a3f2"
+}
+
+test "encodes skewed counts like zlib" {
+    assert hash([counts_for_codes_over_15_bits(size) for size in [3_000u64, 30_000, 200_000]]) == "c48d7d824139e9e911da50daf269e29123239659061881a184314eb1cf40cce1"
+}
+
+test "encodes mixtures like zlib" {
+    assert hash([mixture(400_000, seed) for seed in 1..=3u64]) == "ca9e12d173860f777621459009a9369fb992c38adbb323272b5795c3cc760246"
+}
+
+test "encodes a copy at the place where zlib moves its window like zlib" {
+    let sizes = [65_535u64, 65_536, 98_303, 98_304, 140_000]
+    assert hash([copy_at_window_move(size) for size in sizes]) == "7e4d693c6c3e4407a56215fa32d808b098e000c420473b9d10f039a186884394"
+}
+
+test "writes the same bytes for every split of the input" {
+    for input in [mixture(150_000, 9), copy_at_window_move(140_000)] {
+        let encoder = Encoder.new()
+        let whole: Vec<u8> = []
+        encode(mut encoder, input, 65_536, mut whole)
+        for split in [1u64, 3, 1_000, 32_767, 32_768, 65_535, 100_000, 150_000] {
+            let out: Vec<u8> = []
+            encode(mut encoder, input, split, mut out)
+            std.test.assert_msg(out == whole, "writes of $split bytes")
+        }
+    }
+}
