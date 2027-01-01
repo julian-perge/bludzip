@@ -53,6 +53,12 @@ Links stay as they are:
 
 bludzip refuses some damaged or contradictory files that trrntzip converts, because the new file would lack some of their data. The comment at the top of [zip.blood](zip.blood) lists these cases.
 
+## Speed
+
+bludzip converts a 256 MiB disc image in 6.2 s, and trrntzip with zlib 1.3.2 needs 7.4 s for the same bytes. Each time is the median of 10 runs on an Apple M2 Pro, with synthetic data. The gain depends on the data, from 1.1 times the speed for tables to 2.3 times for empty space. For a 4.2 GiB image, no winner is known yet, because the computer was busy during that measurement. Both programs use one CPU core and less than 6 MiB of memory for one file.
+
+You can repeat the measurement with `./blood run bludzip.bench.main`. It stops when the two programs do not write the same bytes. [bench/README.md](bench/README.md) explains the workloads and how to compare two versions.
+
 ## What a TorrentZip file is
 
 Two people who zip the same files usually get two different zip files. The dates, the file order and the compression settings differ. BitTorrent checks a hash of the bytes, so those two people cannot seed the same torrent.
@@ -78,6 +84,7 @@ bludzip is done when it writes the same bytes as trrntzip.
 - [x] Zip reader and writer that stream, for disc images larger than 4 GB
 - [x] `bludzip FILE`, which converts one zip file in place
 - [x] Command line with the flags of trrntzip
+- [x] Benchmarks against trrntzip that count only when both programs write the same bytes
 - [ ] Maybe later: read `.7z` files directly
 
 ## Work on it

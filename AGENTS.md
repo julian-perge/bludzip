@@ -7,6 +7,7 @@ A TorrentZip tool in Blood. The goal is output that is byte-identical to [trrntz
 - Start each source file with the two licence lines of `main.blood`. A file that ports code from trrntzip also keeps the copyright line of the TorrentZip Team, and a file that ports code from zlib or minizip keeps the notice of that file.
 - `./blood guide` explains the language, and `./blood guide std` lists the standard library.
 - `main.blood` reads the options, `batch.blood` lists the files and shares them among the workers, `zip*.blood` converts one file, `owner.blood` keeps its owner, and `deflate*.blood` compresses.
+- `bench/` has the benchmarks. After a change to `bench/corpus.blood`, update the hashes in `bench/manifest.json`.
 - When you change an option or a message, also change the help text in `main.blood` and the section "Use it" in `README.md`.
 
 Run these checks before each commit:
