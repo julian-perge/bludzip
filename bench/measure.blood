@@ -7,18 +7,21 @@ pub struct Limits { pub runs: Option<u64>, pub max_load: f64, pub wait_minutes: 
 
 priv const WARMUPS: u64 = 1
 
+pub struct Input { pub path: str, pub sha256: str, pub packed: Option<Packed> }
+
 pub fn measure(
-    w: Workload, programs: [Program], cache: str, limits: Limits, saved: Option<Report>,
+    w: Workload, input: Input, programs: [Program], cache: str, limits: Limits, saved: Option<Report>,
 ) -> Measured needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
-    let input = "$cache/corpus/${w.id}.zip"
-    make_input(input, w)?
     let work = "$cache/work"
     if std.sys.Fs.exists(work)? { std.sys.Fs.remove_tree(work)? }
-    for n in 0..programs.len() { std.sys.Fs.make_dir_all("$work/$n")? }
+    std.sys.Fs.make_dir_all(work)?
 
     std.sys.Stdio.eprintln("${w.id}: checking that all programs write the same file")
-    let output = common_output(input, work, programs)?
-    if output.sha256 == w.input_sha256 { fail Stop { why: "${w.id}: the programs left the input as it was" } }
+    let output = common_output(input.path, work, programs)?
+    if output.sha256 == input.sha256 { fail Stop { why: "${w.id}: the programs left the input as it was" } }
+    if input.packed is .Some(p) && p.output_sha256 != output.sha256 {
+        fail Stop { why: "${w.id}: the programs wrote a file with the SHA-256 ${output.sha256}, but the manifest has ${p.output_sha256}" }
+    }
 
     wait_for_quiet(limits)?
     std.sys.Stdio.eprintln("${w.id}: timing")
@@ -27,7 +30,7 @@ pub fn measure(
         "$cache/bin/bbench", "--runs", "${limits.runs ?? w.runs}", "--warmup", "$WARMUPS", "--order", "balanced",
         "--no-verify", "--bytes", "$data_bytes", "--json", "timing.json", "--color", "never",
     ]
-    let before = matching(saved, w)
+    let before = matching(saved, w.id, input)
     if before is .Some(m) {
         std.sys.write_text("$work/saved.json", m.bbench.encode())?
         bbench.push("--compare")
@@ -35,10 +38,10 @@ pub fn measure(
     }
     for n in 0..programs.len() {
         let p = programs[n]
-        let file = "$n/in.zip"
+        let line = std.text.join([quoted(word) for word in command(p, "$n/${input_name(input.path)}")], " ")
         for argument in [
-            "--name", p.name.clone(), "--prepare", "../bin/bench stage ../corpus/${w.id}.zip $file",
-            "--cleanup", "../bin/bench verify ${output.sha256} $file", std.text.join(command(p, file), " "),
+            "--name", p.name.clone(), "--prepare", "../bin/bench stage ../corpus/${w.id}.${w.extension()} $n",
+            "--cleanup", "../bin/bench verify ${output.sha256} $n", line,
         ] { bbench.push(argument.clone()) }
     }
     let _ = output_of(work, bbench)?
@@ -51,8 +54,9 @@ pub fn measure(
     for line in timing.changes(busy || was_busy) { std.sys.Stdio.eprintln("${w.id}: $line") }
     if saved.is_some() && before.is_none() { std.sys.Stdio.eprintln("${w.id}: the saved report has no run with the same input") }
     Measured {
-        id: w.id.clone(), files: w.files, data_bytes, input_bytes: std.sys.Fs.stat(input)?.len, input_sha256: w.input_sha256.clone(),
-        output_bytes: output.bytes, output_sha256: output.sha256, peak_load: timing.peak_load(), busy, rows: timing.rows(busy), bbench: bbench_report,
+        id: w.id.clone(), files: w.files, data_bytes, input_bytes: std.sys.Fs.stat(input.path)?.len, input_sha256: input.sha256.clone(),
+        packed: input.packed.clone(), output_bytes: output.bytes, output_sha256: output.sha256, peak_load: timing.peak_load(), busy,
+        rows: timing.rows(busy), bbench: bbench_report,
     }
 }
 
@@ -62,11 +66,17 @@ priv fn sum(sizes: [u64]) -> u64 {
     total
 }
 
-priv fn matching(saved: Option<Report>, w: Workload) -> Option<Measured> {
+/// Another version of 7-Zip is also another rival, so `packed` must be the same too.
+priv fn matching(saved: Option<Report>, id: str, input: Input) -> Option<Measured> {
     let .Some(report) = saved else { return .None }
-    for m in report.workloads { if m.id == w.id && m.input_sha256 == w.input_sha256 { return .Some(m.clone()) } }
+    for m in report.workloads {
+        if m.id == id && m.input_sha256 == input.sha256 && m.packed == input.packed { return .Some(m.clone()) }
+    }
     .None
 }
+
+/// bbench splits a command into words as a shell does.
+priv fn quoted(word: str) -> str { if word.contains(" ") { "'$word'" } else { word.clone() } }
 
 priv fn command(p: Program, file: str) -> Vec<str> {
     let argv: Vec<str> = [p.path.clone()]
@@ -75,15 +85,17 @@ priv fn command(p: Program, file: str) -> Vec<str> {
     argv
 }
 
-priv fn make_input(path: str, w: Workload) needs { std.sys.Fs, std.sys.Stdio } fails { Stop, std.sys.IoError } {
-    if std.sys.Fs.exists(path)? && sha256_of(path)? == w.input_sha256 { return }
+pub fn make_input(path: str, w: Workload, sha256: str) -> Input needs { std.sys.Fs, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let input = Input { path: path.clone(), sha256: sha256.clone(), packed: .None }
+    if std.sys.Fs.exists(path)? && sha256_of(path)? == sha256 { return input }
     std.sys.Stdio.eprintln("${w.id}: making the input")
     try { write_input(path, w)? } catch {
         std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: path.clone() },
         fault => fail Stop { why: "${w.id}: $fault" },
     }
     let got = sha256_of(path)?
-    if got != w.input_sha256 { fail Stop { why: "${w.id}: the new input has the SHA-256 $got, but the manifest has ${w.input_sha256}" } }
+    if got != sha256 { fail Stop { why: "${w.id}: the new input has the SHA-256 $got, but the manifest has $sha256" } }
+    input
 }
 
 pub struct Output { pub sha256: str, pub bytes: u64 }
@@ -94,18 +106,20 @@ pub fn common_output(
     let common: Option<Output> = .None
     for n in 0..programs.len() {
         let p = programs[n]
-        let file = "$work/$n/in.zip"
-        stage(input, file)?
-        let argv = command(p, "$n/in.zip")
+        let folder = "$work/$n"
+        let file = "$folder/in.zip"
+        stage(input, folder)?
+        let argv = command(p, "$n/${input_name(input)}")
         // macOS 15 looks for a relative program in the folder of this process, not in `work`.
         argv[0] = std.path.join(work, p.path)
         let _ = output_of(work, argv)?
+        if !std.sys.Fs.exists(file)? { fail Stop { why: "${p.name} wrote no zip file, so no time counts" } }
         let got = sha256_of(file)?
         if common is .Some(want) && got != want.sha256 {
             fail Stop { why: "the outputs differ, so no time counts: ${programs[0].name} wrote ${want.sha256}, and ${p.name} wrote $got" }
         }
         common = .Some(Output { sha256: got, bytes: std.sys.Fs.stat(file)?.len })
-        std.sys.Fs.remove(file)?
+        std.sys.Fs.remove_tree(folder)?
     }
     let .Some(output) = common else { fail Stop { why: "there is no program to run" } }
     output

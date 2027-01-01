@@ -3,7 +3,7 @@
 namespace bludzip.bench
 
 priv fn workload(kind: Kind, files: u64) -> Workload {
-    Workload { id: "test", kind, files, file_bytes: 50_000, seed: 3, runs: 6, opt_in: false, input_sha256: "" }
+    Workload { id: "test", kind, files, file_bytes: 50_000, seed: 3, runs: 6, opt_in: false, input: .Zip { sha256: "" } }
 }
 
 test "content repeats for the same seed and has the size that was asked for" {
@@ -16,14 +16,20 @@ test "content repeats for the same seed and has the size that was asked for" {
 }
 
 test "the corpus still has the bytes that the manifest names" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, bludzip.Owners.InMemory } {
         let manifest = read_json<Manifest>("bench/manifest.json")?
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close_quiet(move dir)
-        for w in chosen(manifest, .Some("smoke"))? {
+        for w in chosen(manifest, .Some("smoke,7z-smoke"))? {
             let path = dir.join("in.zip")?
             write_input(path, w)?
-            assert sha256_of(path)? == w.input_sha256
+            match w.input {
+                .Zip { sha256 } => { assert sha256_of(path)? == sha256 },
+                .SevenZip { archive } => {
+                    let _ = bludzip.zip.convert(path, .{}, { _ => }, || false)?
+                    assert sha256_of(path)? == archive.output_sha256
+                },
+            }
         }
         assert (try { chosen(manifest, .Some("smoke,other"))?; false } catch { Stop { .. } => true })
     }
@@ -53,7 +59,6 @@ priv fn outcome_of(programs: [Program]) -> Result<str, str> needs { std.sys.Env,
     defer std.test.TempDir.close_quiet(move dir)
     let input = dir.join("input.zip")?
     std.sys.write_text(input, "input")?
-    for n in 0..programs.len() { std.sys.Fs.make_dir_all(dir.join("$n")?)? }
     let work = std.path.parent(input) ?? "."
     try {
         .Ok(common_output(input, work, programs)?.sha256)
@@ -71,22 +76,165 @@ test "a program that writes other bytes stops the benchmark" {
         let failing = Program { arguments: ["-c", "exit 3"], ..writes("a") }
         let failed = outcome_of([writes("a"), failing])?
         assert failed is .Err(why) && why.contains("exited with 3")
+        let idle = outcome_of([Program { name: "idle", arguments: ["-c", "rm \"$$0\""], ..writes("a") }])?
+        assert idle == .Err("idle wrote no zip file, so no time counts")
     }
 }
 
-test "a run with a wrong output fails after the run" {
+test "a run with a wrong output fails after the run, and the next run starts from nothing" {
     provide { std.sys.Host } {
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close_quiet(move dir)
-        let (from, to) = (dir.join("from")?, dir.join("to")?)
+        let (from, folder) = (dir.join("from.zip")?, dir.join("run")?)
         std.sys.write_text(from, "right")?
-        stage(from, to)?
-        assert std.sys.Fs.read_text(to)? == "right"
-        let wrong = try { verify(std.enc.hex_32(std.crypto.sha256(b"other")), to)?; false } catch { Stop { .. } => true, e => fail e }
-        assert wrong
-        verify(std.enc.hex_32(std.crypto.sha256(b"right")), to)?
-        assert !std.sys.Fs.exists(to)?
+        stage(from, folder)?
+        assert std.sys.Fs.read_text("$folder/in.zip")? == "right"
+        let again = try { stage(from, folder)?; "" } catch { Stop { why } => why, e => fail e }
+        assert again.contains("files of an earlier run")
+        let wrong = try { verify(std.enc.hex_32(std.crypto.sha256(b"other")), folder)?; "" } catch { Stop { why } => why, e => fail e }
+        assert wrong.contains("has the SHA-256")
+        verify(std.enc.hex_32(std.crypto.sha256(b"right")), folder)?
+        assert !std.sys.Fs.exists(folder)?
     }
+}
+
+priv fn script(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { Stop, std.sys.IoError } {
+    std.sys.write_text(path, "#!/bin/sh\nset -e\n$text")?
+    let _ = output_of(".", ["chmod", "+x", path.clone()])?
+}
+
+test "the rival of a .7z file unpacks, stores and converts in this order" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (sevenzip, trrntzip, log) = (dir.join("7zz")?, dir.join("trrntzip")?, dir.join("log")?)
+        let folder = dir.join("run")?
+        std.sys.Fs.make_dir_all(folder)?
+        script(sevenzip, "echo \"7zz $$*\" >> $log\nif [ $$1 = x ]; then mkdir new; else test \"$$(basename \"$$PWD\")\" = new; fi\n")?
+        script(trrntzip, "echo \"trrntzip $$*\" >> $log\n")?
+        unpack(sevenzip, [trrntzip.clone(), "-q"], folder)?
+        let wanted = "7zz x -mmt1 -bd -bso0 -onew in.7z\n7zz a -tzip -mx0 -mmt1 -bd -bso0 ../in.zip *\ntrrntzip -q $folder/in.zip\n"
+        assert std.sys.Fs.read_text(log)? == wanted
+
+        script(sevenzip, "exit 2\n")?
+        let failed = try { unpack(sevenzip, [trrntzip.clone()], folder)?; "" } catch { Stop { why } => why, e => fail e }
+        assert failed.contains("exited with 2")
+        assert std.sys.Fs.read_text(log)? == wanted
+    }
+}
+
+priv const LISTING: str = """
+7-Zip (z) 26.07 (arm64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-12-29
+
+--
+Path = in.7z
+Type = 7z
+Method = LZMA:24
+Solid = +
+Blocks = 1
+
+----------
+Path = 1.bin
+Size = 5
+Method = LZMA:24
+
+Path = 3.bin
+Size = 5
+
+Path = 2.iso
+Size = 5
+
+"""
+
+priv const PIN: Archive = Archive { method: "LZMA", level: 5, dictionary_mib: 16, output_sha256: "pin" }
+
+priv fn fault_in(listing: str) -> str { listing_fault(parse_listing(listing), workload(.Disc, 3), PIN) ?? "" }
+
+test "an archive that is not what the workload asks for stops the benchmark" {
+    assert parse_version(LISTING)? == "7-Zip (z) 26.07 (arm64)"
+    assert parse_version("\n7-Zip [64] 16.02 : Copyright (c) 1999-2016 Igor Pavlov : 2016-05-21\n")? == "7-Zip [64] 16.02"
+    assert fault_in(LISTING) == ""
+    assert fault_in(LISTING.replace("Method = LZMA:24", "Method = BCJ LZMA:24")).starts_with("7-Zip used the method")
+    assert fault_in(LISTING.replace("Blocks = 1", "Blocks = 2")) == "7-Zip made 2 blocks, not one"
+    assert fault_in(LISTING.replace("Path = 2.iso", "")) == "7-Zip packed 2 files, not 3"
+    assert fault_in(LISTING.replace("3.bin", "2.bin").replace("2.iso", "3.iso")) == "the files have the order of a TorrentZip file already"
+}
+
+test "an archive is made again only when 7-Zip, its switches or the pin changed" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let (program, log, path) = (dir.join("7zz")?, dir.join("log")?, dir.join("in.7z")?)
+        // The last file name and the archive are the last two words of `7zz a`.
+        script(program, """
+if [ "$$1" = a ]; then
+  echo made >> $log
+  while [ $$# -gt 2 ]; do shift; done
+  echo packed > "$$1"
+else
+  cat <<'END'
+$LISTING
+END
+fi
+
+""")?
+        let w = Workload { file_bytes: 10, ..workload(.Text, 3) }
+        let old = SevenZip { path: program.clone(), version: "7-Zip 1" }
+        let first = make_archive(path, w, PIN, old)?
+        assert first.packed is .Some(p) && p.method == "LZMA:24" && p.sevenzip == "7-Zip 1" && p.sha256 == sha256_of(path)?
+        assert !std.sys.Fs.exists("$path.files")?
+        assert make_archive(path, w, PIN, old)?.packed == first.packed
+        assert std.sys.Fs.read_text(log)? == "made\n"
+        let (new, other) = (SevenZip { path: program.clone(), version: "7-Zip 2" }, Archive { level: 9, ..PIN })
+        let _ = make_archive(path, w, PIN, new)?
+        assert std.sys.Fs.read_text(log)? == "made\nmade\n"
+        let _ = make_archive(path, w, other, new)?
+        assert std.sys.Fs.read_text(log)? == "made\nmade\nmade\n"
+        std.sys.write_text(path, "damaged")?
+        let _ = make_archive(path, w, other, new)?
+        assert std.sys.Fs.read_text(log)? == "made\nmade\nmade\nmade\n"
+    }
+}
+
+test "without 7-Zip, only the .7z workloads are left out" {
+    provide { std.sys.Host } {
+        let all = read_json<Manifest>("bench/manifest.json")?.workloads
+        let (with, none) = split_by_need(all, true)
+        assert with.len() == all.len() && none.is_empty()
+        let (rest, skipped) = split_by_need(all, false)
+        assert rest.len() + skipped.len() == all.len()
+        assert skipped == ["7z-lzma", "7z-lzma2", "7z-files", "7z-4g", "7z-smoke"].to_vec()
+    }
+}
+
+priv fn measured(move packed: Option<Packed>) -> Measured {
+    Measured {
+        id: "test", files: 1, data_bytes: 1, input_bytes: 1, input_sha256: "in", packed, output_bytes: 1, output_sha256: "out",
+        peak_load: 1.0, busy: false, rows: [], bbench: .Null,
+    }
+}
+
+priv fn report(m: Measured) -> Report {
+    Report {
+        created: "", cpu: "", toolchain: Toolchain { blood: "", c_compiler: "", cmake: "", bbench: "", cpu_target: "" },
+        programs: [], max_load: 8.0, workloads: [m.clone()],
+    }
+}
+
+test "a report from before the .7z workloads still counts, and one from another 7-Zip does not" {
+    let old = std.json.encode(report(measured(.None))).replace("\"packed\":null,", "")
+    assert !old.contains("packed")
+    let saved = Option.Some(std.json.decode<Report>(old)?)
+    assert matching(saved, "test", Input { path: "", sha256: "in", packed: .None }).is_some()
+    assert matching(saved, "test", Input { path: "", sha256: "other", packed: .None }).is_none()
+    assert !report(measured(.None)).table().contains("7-Zip")
+
+    let packed = Packed { sevenzip: "7-Zip 1", switches: "", method: "LZMA:24", output_sha256: "out", sha256: "in" }
+    let new = report(measured(.Some(packed.clone())))
+    assert new.table().contains("test was packed by 7-Zip 1 with LZMA:24.")
+    let saved_new = Option.Some(new)
+    assert matching(saved_new, "test", packed_input("", packed)).is_some()
+    assert matching(saved_new, "test", packed_input("", Packed { sevenzip: "7-Zip 2", ..packed })).is_none()
 }
 
 test "reads the load average of macOS and Linux" {

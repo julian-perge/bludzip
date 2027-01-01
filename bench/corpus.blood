@@ -21,7 +21,21 @@ pub struct Workload {
     pub seed: u64
     pub runs: u64
     pub opt_in: bool
-    pub input_sha256: str
+    pub input: Pin
+}
+
+/// What makes sure that the input has the right bytes.
+@derive(std.Json)
+pub enum Pin {
+    Zip { sha256: str },
+    SevenZip { archive: Archive },
+}
+
+pub fn Workload.extension(w: Workload) -> str {
+    match w.input {
+        .Zip { .. } => "zip",
+        .SevenZip { .. } => "7z",
+    }
 }
 
 priv const SECTOR: u64 = 2_048
@@ -102,8 +116,33 @@ pub fn sizes(w: Workload) -> Vec<u64> {
     [rng.below(2 * w.file_bytes + 1) for _ in 0..w.files]
 }
 
-/// Writes the zip file of `w`. trrntzip and bludzip skip a file with a valid seal, so this one is
-/// broken. The names are in the wrong order.
+/// The names of a zip workload are in the wrong order. Those of a .7z workload have two extensions,
+/// because 7-Zip sorts by extension, and TorrentZip does not.
+priv fn file_name(w: Workload, n: u64) -> str {
+    let number = w.files - n
+    match w.input {
+        .Zip { .. } => "$number.bin",
+        .SevenZip { .. } => if number % 2 == 1 { "$number.bin" } else { "$number.iso" },
+    }
+}
+
+/// The data of file `n` from `at` on, at most `CHUNK` bytes.
+priv fn piece(w: Workload, n: u64, at: u64, size: u64) -> Vec<u8> {
+    content(w.kind, std.rand.splitmix_word(w.seed + n, at), std.num.min(CHUNK, size - at))
+}
+
+pub fn write_files(folder: str, w: Workload) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sizes = sizes(w)
+    for n in 0..w.files {
+        let file = std.sys.Fs.open("$folder/${file_name(w, n)}", .ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close_quiet(move file)
+        let at: u64 = 0
+        while at < sizes[n] { at += std.sys.Fs.write_at(file, at, piece(w, n, at, sizes[n]))? }
+    }
+}
+
+/// Writes the files of `w` as a zip file. trrntzip and bludzip skip a file with a valid seal, so
+/// this one is broken.
 pub fn write_input(path: str, w: Workload) needs { std.sys.Fs } fails { std.sys.IoError, bludzip.zip.Fault } {
     let file = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
     defer std.sys.Fs.close_quiet(move file)
@@ -114,11 +153,11 @@ pub fn write_input(path: str, w: Workload) needs { std.sys.Fs } fails { std.sys.
     for n in 0..w.files {
         let size = sizes[n]
         let crc: u32 = 0
-        writer.start("${w.files - n}.bin", size)
+        writer.start(file_name(w, n), size)
         writer.write(EMPTY_BLOCK)?
         let at: u64 = 0
         while at < size {
-            let plain = content(w.kind, std.rand.splitmix_word(w.seed + n, at), std.num.min(CHUNK, size - at))
+            let plain = piece(w, n, at, size)
             crc = std.hash.crc32_from(crc, plain)
             encoder.write(plain, mut packed)
             writer.write(packed)?

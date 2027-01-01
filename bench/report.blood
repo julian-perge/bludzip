@@ -20,6 +20,7 @@ pub struct Measured {
     pub data_bytes: u64
     pub input_bytes: u64
     pub input_sha256: str
+    pub packed: Option<Packed>
     pub output_bytes: u64
     pub output_sha256: str
     pub peak_load: f64
@@ -124,8 +125,21 @@ pub fn Report.table(r: Report) -> str {
             out.push("| ${row.runs} | ${fixed(100.0 * row.cpu_share, 0)}% | ${fixed(mebibytes(row.peak_memory_bytes), 1)} MiB | ${row.verdict} |\n")
         }
     }
+    let archives = [(w.id.clone(), p.clone()) for w in r.workloads if w.packed is .Some(p)]
+    if archives.is_empty() { return out }
+    out.push("\n")
+    for (id, p) in archives { out.push("$id was packed by ${p.sevenzip} with ${p.method}.\n") }
+    out.push(SEVENZIP_NOTE)
     out
 }
+
+priv const SEVENZIP_NOTE: str = """
+A row that starts with 7-Zip is one command that runs programs one after the other:
+7-Zip unpacks the archive, 7-Zip stores the files in a zip, and trrntzip converts it.
+The time and the CPU are those of all of them together. The peak memory is that of the
+program that needs the most, not the sum. Every program uses one thread.
+
+"""
 
 pub fn Timing.changes(t: Timing, busy: bool) -> Vec<str> {
     let .Some(c) = t.comparison else { return [] }

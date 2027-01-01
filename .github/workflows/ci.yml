@@ -156,11 +156,23 @@ jobs:
           ./bludzip -f "$RUNNER_TEMP/owned.zip"
           test "$(stat -c '%u %g %a' "$RUNNER_TEMP/owned.zip")" = "$(id -u) $(id -g) 660"
 
-      # The times do not count here, because shared runners are noisy.
-      - name: Run the benchmark program on a small input
+      - name: Install 7-Zip where the runner lacks it
         if: ${{ !matrix.cpu }}
         run: |
-          ./blood run bludzip.bench.main -- --only smoke --max-load 1000
+          if ! command -v 7zz && ! command -v 7z; then
+            if [ "$RUNNER_OS" = macOS ]; then
+              brew install sevenzip
+            else
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends 7zip
+            fi
+          fi
+
+      # The times do not count here, because shared runners are noisy.
+      - name: Run the benchmark program on small inputs
+        if: ${{ !matrix.cpu }}
+        run: |
+          ./blood run bludzip.bench.main -- --only smoke,7z-smoke --max-load 1000
           if ./blood run bludzip.bench.main -- --only smoke --max-load 1000 --bludzip /usr/bin/true 2> wrong.txt; then
             echo "It accepted a program with a wrong output." >&2
             exit 1
