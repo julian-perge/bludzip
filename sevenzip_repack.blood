@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+namespace bludzip.sevenzip
+
+/// What a deflate encoder makes of no data.
+priv const NO_DATA: [u8; 2] = [3, 0]
+
+@derive(Copy)
+priv struct Interrupted {}
+
+/// The entry at this turn cannot be written.
+@derive(Copy)
+priv struct BadEntry { turn: u64, fault: bludzip.zip.Fault }
+
+/// The entries with data, in the order of the archive. Each one is given by its turn, which is its
+/// place in the zip file.
+priv fn turns_of(entries: [Entry]) -> Vec<u64> {
+    let turns = [turn for turn in 0..entries.len() if entries[turn].size() > 0]
+    turns.sort_by { a, b => entries[a].file.cmp(entries[b].file) }
+    turns
+}
+
+/// Whether some data comes out of the archive before its turn.
+priv fn needs_parking(turns: [u64]) -> bool {
+    for i in 1..turns.len() {
+        if turns[i] < turns[i - 1] { return true }
+    }
+    false
+}
+
+/// Where the compressed data of an entry waits in the second file. A `len` of 0 means nowhere.
+@derive(Copy)
+priv struct Parked { at: u64 = 0, len: u64 = 0 }
+
+/// The files that the data goes through.
+@derive(Copy)
+priv struct Files {
+    source: view std.os.Fd
+    target: view std.os.Fd
+    parking: view std.os.Fd
+}
+
+priv struct Progress {
+    /// The entry whose turn it is.
+    next: u64 = 0
+    /// By the turn of the entry.
+    parked: Vec<Parked>
+    parking_len: u64 = 0
+}
+
+/// Writes the zip file in its own order, while the data comes in the order of the archive. So each
+/// folder is unpacked once.
+///
+/// Data whose turn has come goes straight into the zip file. Other data is compressed into the file
+/// `parking`, and copied from there when its turn comes.
+priv fn repack(
+    archive: Archive, files: Files, entries: [Entry], turns: [u64], stopped: || -> bool from { stopped },
+) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let writer = bludzip.zip.Writer.new(files.target)
+    let progress = Progress { parked: Vec.filled(entries.len(), Parked {}) }
+    try {
+        repack_folders(archive, files, entries, turns, mut writer, mut progress, stopped)?
+        write_waiting(files, entries, mut writer, mut progress, stopped)?
+        let _ = writer.finish()?
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        Interrupted {} => fail Error.Stopped,
+        BadEntry { turn, fault } => fail Error.Entry { name: entries[turn].name.clone(), fault: .Zip { fault } },
+    }
+}
+
+priv fn repack_folders(
+    archive: Archive, files: Files, entries: [Entry], turns: [u64], mut writer: bludzip.zip.Writer, mut progress: Progress,
+    stopped: || -> bool from { stopped },
+) needs { std.sys.Fs } fails { BadEntry, Interrupted, std.sys.IoError } {
+    let encoder = bludzip.deflate.Encoder.new()
+    let done = 0u64
+    while done < turns.len() {
+        let .Some(folder) = entries[turns[done]].folder() else { return }
+        let reader = FolderReader.new(archive.folders[folder]) catch {
+            fault => fail BadEntry { turn: turns[done], fault },
+        }
+        while done < turns.len() && entries[turns[done]].folder() == .Some(folder) {
+            let turn = turns[done]
+            write_waiting(files, entries, mut writer, mut progress, stopped)?
+            pack(files, turn, entries[turn], mut reader, mut encoder, mut writer, mut progress, stopped) catch {
+                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+                Interrupted {} => fail Interrupted {},
+                fault => fail BadEntry { turn, fault },
+            }
+            done += 1
+        }
+    }
+}
+
+priv fn pack(
+    files: Files, turn: u64, entry: Entry, mut reader: FolderReader, mut encoder: bludzip.deflate.Encoder, mut writer: bludzip.zip.Writer,
+    mut progress: Progress, stopped: || -> bool from { stopped },
+) needs { std.sys.Fs } fails { bludzip.zip.Fault, Interrupted, std.sys.IoError } {
+    let has_turn = turn == progress.next
+    if has_turn { writer.start(entry.name, entry.size()) }
+    let parked_at = progress.parking_len
+    let packed: Vec<u8> = []
+    let crc = 0u32
+    let left = entry.size()
+    while left > 0 {
+        if stopped() { fail Interrupted {} }
+        let piece = reader.next(files.source, left)?
+        left -= piece.len()
+        crc = std.hash.crc32_from(crc, piece)
+        encoder.write(piece, mut packed)
+        if left == 0 { encoder.finish(mut packed) }
+        if has_turn {
+            writer.write(packed)?
+        } else {
+            progress.parking_len += std.sys.Fs.write_at(files.parking, progress.parking_len, packed)?
+        }
+        packed.clear()
+    }
+    reader.check_end(files.source)?
+    if crc != entry.crc() { fail bludzip.zip.Fault.BadCrc }
+    if has_turn {
+        writer.finish_entry(entry.crc(), entry.size())?
+        progress.next += 1
+    } else {
+        progress.parked[turn] = Parked { at: parked_at, len: progress.parking_len - parked_at }
+    }
+}
+
+/// Writes the entries whose turn has come and that need nothing more from the archive.
+priv fn write_waiting(
+    files: Files, entries: [Entry], mut writer: bludzip.zip.Writer, mut progress: Progress, stopped: || -> bool from { stopped },
+) needs { std.sys.Fs } fails { BadEntry, Interrupted, std.sys.IoError } {
+    while progress.next < entries.len() {
+        let turn = progress.next
+        let entry = entries[turn]
+        let parked = progress.parked[turn]
+        if parked.len == 0 && entry.size() > 0 { return }
+        writer.start(entry.name, entry.size())
+        if parked.len == 0 { writer.write(NO_DATA)? } else { write_parked(files, parked, mut writer, stopped)? }
+        writer.finish_entry(entry.crc(), entry.size()) catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            fault => fail BadEntry { turn, fault },
+        }
+        progress.next += 1
+    }
+}
+
+priv fn write_parked(
+    files: Files, parked: Parked, mut writer: bludzip.zip.Writer, stopped: || -> bool from { stopped },
+) needs { std.sys.Fs } fails { Interrupted, std.sys.IoError } {
+    let chunk = std.bytes.Bytes.with_capacity(CHUNK)
+    let at = parked.at
+    let end = parked.at + parked.len
+    while at < end {
+        if stopped() { fail Interrupted {} }
+        chunk.clear()
+        let got = std.sys.Fs.read_at(files.parking, at, std.num.min(CHUNK, end - at), mut chunk)?
+        if got == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "" } }
+        writer.write(chunk)?
+        at += got
+    }
+}

@@ -41,8 +41,8 @@ test "refuses a command that it does not understand, and converts nothing" {
         provide { std.sys.MemFs } {
             std.sys.Fs.write("a.zip", files.small)?
             let cases: [([str], str)] = [
-                ([], "no zip file or folder given"),
-                (["-q"], "no zip file or folder given"),
+                ([], "no file or folder given"),
+                (["-q"], "no file or folder given"),
                 (["-x", "a.zip"], "unknown option -x"),
                 (["-qx", "a.zip"], "unknown option -qx"),
                 (["a.zip", "--force"], "unknown option --force"),
@@ -73,6 +73,33 @@ test "converts a zip file in place once" {
             let second = captured(["a.zip"])?
             assert second.status == 0 && second.out == "a.zip: already a TorrentZip file\n"
             assert std.sys.Fs.read("a.zip")? == files.small_done
+        }
+    }
+}
+
+test "makes a zip file from a .7z file, and removes the .7z file only on request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let archive = fixture("7z/lzma2.7z")?
+        let want = fixture("7z/files.tzip")?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("dir")?
+            std.sys.Fs.write("dir/Game.7Z", archive)?
+            assert captured(["dir"])?.out == "0 converted, 0 already done, 0 refused, 0 failed\n"
+            assert captured(["dir/Game.7Z"])?.out == "dir/Game.7Z: converted to dir/Game.zip\n"
+            assert std.sys.Fs.read("dir/Game.zip")? == want
+            assert captured(["-7", "-q", "dir"])?.out == "0 converted, 2 already done, 0 refused, 0 failed\n"
+            let forced = captured(["-f", "-d", "dir/Game.7Z"])?
+            assert forced.status == 1 && std.sys.Fs.read("dir/Game.zip")? == want
+            assert forced.err == "bludzip: dir/Game.7Z: dir/Game.zip exists already and is not a TorrentZip file with the same files\n"
+            assert std.sys.Fs.read("dir/Game.7Z")? == archive
+
+            let removed = captured(["-7qr", "dir"])?
+            assert removed.status == 0
+            assert removed.out == "dir/Game.7Z: already converted to dir/Game.zip, and removed\n0 converted, 2 already done, 0 refused, 0 failed\n"
+            assert !std.sys.Fs.exists("dir/Game.7Z")?
+            std.sys.Fs.write("new.7z", archive)?
+            assert captured(["-R", "new.7z"])?.out == "new.7z: converted to new.zip, and removed\n"
+            assert !std.sys.Fs.exists("new.7z")? && std.sys.Fs.read("new.zip")? == want
         }
     }
 }

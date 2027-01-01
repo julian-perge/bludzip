@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+namespace bludzip.sevenzip
+
+/// Splits an archive that has its header at the end, as 7-Zip writes it.
+priv fn split(archive: [u8]) -> Parts {
+    let header_at = START_LEN + std.bytes.load_u64_le(archive, 12)
+    Parts { packed: archive[START_LEN..header_at].to_vec(), header: archive[header_at..].to_vec() }
+}
+
+/// Whether the archive was refused. A zip file must hold what its own directory says.
+priv fn is_refused(input: [u8]) -> bool fails { bludzip.zip.Error, std.sys.IoError } {
+    let got = converted(input)?
+    if got.outcome.is_none() {
+        assert got.error != ""
+        return true
+    }
+    provide { bludzip.Owners.InMemory, std.sys.MemFs } {
+        std.sys.Fs.write("out.zip", got.zip)?
+        let _ = bludzip.zip.convert("out.zip", .{ force: true }, { _ => }, || false)?
+        assert std.sys.Fs.read("out.zip")? == got.zip
+    }
+    false
+}
+
+priv fn samples() -> Vec<(Vec<u8>, Vec<u8>)> needs { std.sys.Fs } fails { bludzip.zip.Error, bludzip.zip.Fault, std.sys.IoError } {
+    let files = fixture("files.tzip")?
+    [
+        (sealed(parts_of(mixed())), expected(mixed())?),
+        (sealed(with_packed_header(parts_of(mixed()))), expected(mixed())?),
+        (fixture("lzma.7z")?, files.clone()),
+        (fixture("lzma2.7z")?, files.clone()),
+        (fixture("folders.7z")?, files),
+    ]
+}
+
+test "a cut gives an error" {
+    provide { std.sys.Host } {
+        for (whole, _) in samples()? {
+            for len in 0..whole.len() { assert converted(whole[0..len])?.outcome.is_none() }
+        }
+    }
+}
+
+test "a flipped byte gives an error or the same result" {
+    provide { std.sys.Host } {
+        for (whole, want) in samples()? {
+            let accepted = 0u64
+            for at in 0..whole.len() {
+                for mask in [1u8, 0x80, 0xff] {
+                    let bad = whole.clone()
+                    bad[at] = bad[at] ^ mask
+                    let got = converted(bad)?
+                    if got.outcome.is_some() {
+                        accepted += 1
+                        assert got.zip == want
+                    }
+                }
+            }
+            // The minor version, and a few bits that a decoder does not need.
+            assert accepted < 20
+        }
+    }
+}
+
+test "a changed header with the right CRC32 gives an error or a valid zip file" {
+    provide { std.sys.Host } {
+        let huge: [[u8]; 4] = [
+            b"\xff\xff\xff\xff\xff\xff\xff\xff\xff", b"\xff\xff\xff\xff\xff\xff\xff\xff\x7f", b"\xff\x00\x00\x00\x00\x00\x00\x00\x80", b"\xf0\xff\xff\xff\xff",
+        ]
+        for base in [parts_of(mixed()), with_packed_header(parts_of(mixed())), split(fixture("lzma.7z")?), split(fixture("lzma2.7z")?), split(fixture("folders.7z")?)] {
+            let refused = 0u64
+            let tried = 0u64
+            for at in 0..base.header.len() {
+                for value in [0u8, 1, 2, 0x7f, 0x80, 0xff, base.header[at].wrapping_add(1), base.header[at].wrapping_sub(1)] {
+                    let bad = Parts { packed: base.packed.clone(), header: base.header.clone() }
+                    bad.header[at] = value
+                    tried += 1
+                    if is_refused(sealed(bad))? { refused += 1 }
+                }
+                for number in huge {
+                    let header = base.header[..at].to_vec()
+                    header.push_bytes(number)
+                    header.push_bytes(base.header[at + 1..])
+                    tried += 1
+                    if is_refused(sealed(Parts { packed: base.packed.clone(), header }))? { refused += 1 }
+                }
+                assert converted(sealed(Parts { packed: base.packed.clone(), header: base.header[..at].to_vec() }))?.outcome.is_none()
+            }
+            assert refused > tried / 3
+        }
+    }
+}
+
+test "many changes at once give an error or a valid zip file" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let base = parts_of(mixed())
+    for _ in 0..2_000 {
+        let bad = Parts { packed: base.packed.clone(), header: base.header.clone() }
+        for _ in 0..1 + rng.below(4) {
+            let at = rng.below(bad.header.len())
+            bad.header[at] = rng.below(if rng.below(2) == 0 { 0x1a } else { 0x100 }).to_u8()
+        }
+        let _ = is_refused(sealed(bad))?
+    }
+}
+
+test "refuses a packed stream that does not end where its data ends" {
+    let cases: [([u8], str)] = [
+        ([0], ""),
+        ([0, 0], "\"a\": its compressed data is corrupt"),
+        ([1, 0, 0, 'y', 0], "\"a\": its compressed data is corrupt"),
+        ([], "\"a\": its data ends too early"),
+    ]
+    // The data of the last one ends where a read from the file ends and where the output is full. So
+    // nothing has seen the rest of the stream at that point.
+    let at_the_end_of_a_read = Vec.filled(65_534, 1u64)
+    at_the_end_of_a_read.push(2 * CHUNK - 65_534 - 100)
+    at_the_end_of_a_read.push(100)
+    for chunks in [[200u64].to_vec(), [CHUNK].to_vec(), at_the_end_of_a_read] {
+        let len = 0u64
+        let packed_data: Vec<u8> = []
+        for chunk in chunks {
+            // An LZMA2 chunk that is not compressed.
+            packed_data.push_bytes([1, ((chunk - 1) >> 8).to_u8(), ((chunk - 1) & 0xff).to_u8()])
+            packed_data.push_bytes("x".repeat(chunk))
+            len += chunk
+        }
+        for (end, error) in cases {
+            let parts = parts_of([item("a", "x".repeat(len))], [1, 0x21, 0x21, 1, 0])
+            let packed = packed_data.clone()
+            packed.push_bytes(end)
+            // The packed size comes after the first seven bytes.
+            parts.header.put_u64_le(7, packed.len())
+            parts.packed = packed
+            assert converted(sealed(parts))?.error == error
+        }
+    }
+}
+
+test "refuses offsets and sizes in the start header that overflow" {
+    let whole = sealed(parts_of(mixed()))
+    for field in [12u64, 20] {
+        for value in [std.u64.MAX, std.u64.MAX - 31, 1u64 << 63, 1u64 << 32, whole.len(), whole.len() - 32] {
+            let bad = whole.clone()
+            bad.put_u64_le(field, value)
+            bad.put_u32_le(8, std.hash.crc32(bad.view_of()[12..32]))
+            assert converted(bad)?.outcome.is_none()
+        }
+    }
+}
+
+test "refuses more files, folders and parts of folders than the limit" {
+    let filler = Vec.filled(MAX_ITEMS + 100, 0u8)
+    let files: Vec<u8> = [HEADER.to_u8(), FILES.to_u8()]
+    let folders: Vec<u8> = [HEADER.to_u8(), MAIN_STREAMS.to_u8(), UNPACK_INFO.to_u8(), FOLDER.to_u8()]
+    let parts: Vec<u8> = [HEADER.to_u8(), MAIN_STREAMS.to_u8(), PACK_INFO.to_u8(), 0, 1, SIZE.to_u8(), 0, END.to_u8(), UNPACK_INFO.to_u8(), FOLDER.to_u8(), 1, 0]
+    parts.push_bytes(COPY_CODER)
+    parts.push_bytes([UNPACK_SIZE.to_u8(), 0, END.to_u8(), SUBSTREAMS_INFO.to_u8(), SUBSTREAM_COUNT.to_u8()])
+    for start in [files, folders, parts] {
+        let header = start.clone()
+        push_number(mut header, MAX_ITEMS + 1)
+        header.push_bytes(filler)
+        assert converted(sealed(Parts { packed: [], header }))?.error == "it has more than 1000000 files or streams, which bludzip does not support"
+    }
+}
+
+test "refuses a large header before it makes room for it" {
+    // The packed header claims one byte more than the limit.
+    let inner = Parts { packed: [], header: [] }
+    let packed_by_lzma: [u8] = [1, 0x23, 3, 1, 1, 5, 0x5d, 0, 0, 1, 0]
+    let header: Vec<u8> = [PACKED_HEADER.to_u8(), PACK_INFO.to_u8(), 0, 1, SIZE.to_u8(), 5, END.to_u8(), UNPACK_INFO.to_u8(), FOLDER.to_u8(), 1, 0]
+    header.push_bytes(packed_by_lzma)
+    header.push(UNPACK_SIZE.to_u8())
+    push_number(mut header, MAX_HEADER + 1)
+    header.push_bytes([END.to_u8(), END.to_u8()])
+    inner.packed = [0, 0, 0, 0, 0]
+    inner.header = header
+    assert converted(sealed(inner))?.error == "the header of the archive is larger than 64 MiB"
+}

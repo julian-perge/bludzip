@@ -34,6 +34,47 @@ test "converts many files with several workers" {
     }
 }
 
+test "converts many .7z files with several workers, and removes them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let archive = std.sys.Fs.read("fixtures/7z/lzma2.7z")?
+        let done = std.sys.Fs.read("fixtures/7z/files.tzip")?
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        for i in 0..50u64 { std.sys.Fs.write(dir.join("$i.7z")?, archive)? }
+        let got = run_with([dir.join("7.7z")?, dir.path()], .{ workers: 4, take_7z: true, remove_7z: true })?
+        assert got.ending.status == 0 && got.err == ""
+        assert got.out.ends_with("\n50 converted, 0 already done, 0 refused, 0 failed\n")
+        for i in 0..50u64 { assert std.sys.Fs.read(dir.join("$i.zip")?)? == done }
+        assert std.sys.Fs.list(dir.path())?.len() == 50
+    }
+}
+
+test "takes the .7z files of a folder only on request, and no links or parts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let archive = std.sys.Fs.read("fixtures/7z/stored.7z")?
+        let encrypted = std.sys.Fs.read("fixtures/7z/encrypted.7z")?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("dir/sub")?
+            std.sys.Fs.write("dir/a.7z", archive)?
+            std.sys.Fs.write("dir/a.7z.001", archive)?
+            std.sys.Fs.write("dir/sub/b.7z", encrypted)?
+            std.sys.Fs.symlink("a.7z", "dir/link.7z")?
+            assert run_with(["dir"])?.out == "0 converted, 0 already done, 0 refused, 0 failed\n"
+            let got = run_with(["dir"], .{ take_7z: true })?
+            assert got.out == "dir/link.7z: skipped, because it is a symbolic link\ndir/a.7z: converted to dir/a.zip\n1 converted, 0 already done, 1 refused, 0 failed\n"
+            assert got.err == "bludzip: dir/sub/b.7z: it has encryption, which bludzip does not support\n"
+            assert std.sys.Fs.list("dir")?.len() == 5 && std.sys.Fs.list("dir/sub")?.len() == 1
+
+            let part = run_with(["dir/a.7z.001"])?
+            assert part.ending.status == 1
+            assert part.err == "bludzip: dir/a.7z.001: one part of a split 7z file. Join the parts first\n"
+            let link = run_with(["dir/link.7z"], .{ remove_7z: true })?
+            assert link.err == "bludzip: dir/link.7z: it is a symbolic link, and -r removes only real files\n"
+            assert std.sys.Fs.list("dir")?.len() == 5
+        }
+    }
+}
+
 test "takes two names of one file as one file" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let small = std.sys.Fs.read("fixtures/small.zip")?
@@ -140,6 +181,23 @@ test "counts a file that another program replaces as failed" {
     }
 }
 
+test "counts a .7z file as failed when the check of its zip file fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let archive = std.sys.Fs.read("fixtures/7z/stored.7z")?
+        let damaged = std.sys.Fs.read("fixtures/7z/files.tzip")?
+        damaged[40] = damaged[40] ^ 1
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("a.7z", archive)?
+            std.sys.Fs.write("a.zip", damaged)?
+            let got = run_with(["a.7z", "a.zip"], .{ remove_7z: true })?
+            assert got.ending.status == 1
+            assert got.err == "bludzip: a.7z: the check of a.zip failed, so the .7z file stays\n"
+            assert got.out.ends_with("\n0 converted, 1 already done, 0 refused, 1 failed\n")
+            assert std.sys.Fs.read("a.7z")? == archive
+        }
+    }
+}
+
 priv layer SlowerThanSignals: std.sys.Fs needs { std.sys.Clock, std.sys.Fs } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
         std.sys.Clock.sleep(std.time.Duration { ns: (3 * SIGNAL_POLL_NS).to_i64() })
@@ -170,16 +228,19 @@ test "an output that nobody reads stops the run and leaves the next files as the
 test "a signal stops the run and leaves every file as it was" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let small = std.sys.Fs.read("fixtures/small.zip")?
+        let archive = std.sys.Fs.read("fixtures/7z/stored.7z")?
         provide { std.sys.MemFs } {
             for name in ["a.zip", "b.zip", "c.zip"] { std.sys.Fs.write(name, small)? }
+            std.sys.Fs.write("d.7z", archive)?
             provide { SlowerThanSignals } {
-                let got = run_with(["a.zip", "b.zip", "c.zip"], .{ workers: 2 }, .Some(.Term))?
+                let got = run_with(["a.zip", "d.7z", "b.zip", "c.zip"], .{ workers: 2, remove_7z: true }, .Some(.Term))?
                 assert got.ending.signal == .Some(.Term) && got.ending.status == 1
                 assert got.err == "bludzip: stopped by SIGTERM\n"
-                assert got.out == "0 converted, 0 already done, 0 refused, 0 failed, 3 not finished\n"
+                assert got.out == "0 converted, 0 already done, 0 refused, 0 failed, 4 not finished\n"
             }
             for name in ["a.zip", "b.zip", "c.zip"] { assert std.sys.Fs.read(name)? == small }
-            assert std.sys.Fs.list(".")?.len() == 3
+            assert std.sys.Fs.read("d.7z")? == archive
+            assert std.sys.Fs.list(".")?.len() == 4
         }
     }
 }

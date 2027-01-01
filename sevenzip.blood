@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+
+/// Reads .7z files and writes their files as TorrentZip files, with the bytes that [[bludzip.zip.convert]]
+/// gives for a zip of the same files. Data goes through in chunks, so memory grows with the number of
+/// files and with the dictionary of the archive, and not with the size of the files.
+///
+/// It reads data that is stored or packed with LZMA or LZMA2, with a dictionary of at most 1 GiB. It
+/// refuses these archives, and the message names the reason:
+/// - encryption, any filter such as BCJ2 or Delta, and any other method
+/// - one part of a split archive, and an archive behind other data, such as an installer
+/// - a header of more than 64 MiB, one with more than 1,000,000 files, or one that has parts in other
+///   streams
+/// - symbolic links, devices, pipes, sockets and the anti-items of an update archive
+/// - a file without a CRC32, because nothing could show that its data is right
+/// - two files with the same name, and a name that is empty, no valid UTF-16, or too long for trrntzip
+namespace bludzip.sevenzip
+
+priv const CHUNK: u64 = bludzip.zip.CHUNK
+
+@derive(Eq)
+pub enum Error {
+    NotSevenZip,
+    CutOff,
+    BadHeader,
+    HeaderTooLarge,
+    Unsupported { what: str },
+    BadName,
+    UnsupportedCount,
+    /// Only with [[Options.remove]].
+    IsLink,
+    /// Only with [[Options.remove]].
+    SpareBytes,
+    /// The zip file exists, and it is not what this conversion makes.
+    OtherZip { zip: str },
+    /// The zip file does not hold the data that the header of the archive describes.
+    BadZip { zip: str },
+    /// Another program changed, replaced or deleted the archive during the conversion.
+    Changed,
+    /// The `stopped` function of [[convert]] said so.
+    Stopped,
+    Entry { name: Vec<u8>, fault: Fault },
+}
+
+@derive(Copy, Eq)
+pub enum Fault {
+    NoCrc,
+    AntiItem,
+    SymbolicLink,
+    SpecialFile,
+    NamedLikeDirectory,
+    Zip { fault: bludzip.zip.Fault },
+}
+
+impl std.Show for Fault {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .NoCrc => s.push("the archive has no CRC32 for it"),
+            .AntiItem => s.push("it is an anti-item, which tells 7-Zip to delete a file"),
+            .SymbolicLink => s.push("it is a symbolic link"),
+            .SpecialFile => s.push("it is a device, a pipe or a socket"),
+            .NamedLikeDirectory => s.push("it is a file, but its name ends with a slash"),
+            .Zip { fault } => s.push("$fault"),
+        }
+    }
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .NotSevenZip => s.push("not a 7z file"),
+            .CutOff => s.push("its end is missing. It was cut off, or it is the first part of a split archive"),
+            .BadHeader => s.push("the header of the archive is corrupt"),
+            .HeaderTooLarge => s.push("the header of the archive is larger than ${MAX_HEADER >> 20} MiB"),
+            .Unsupported { what } => s.push("it has $what, which bludzip does not support"),
+            .BadName => s.push("a file name is empty, too long or not valid UTF-16"),
+            .UnsupportedCount => s.push("trrntzip cannot read a zip file with exactly 65,535 entries"),
+            .IsLink => s.push("it is a symbolic link, and -r removes only real files"),
+            .SpareBytes => s.push("it has bytes that belong to no file, so -r does not remove it"),
+            .OtherZip { zip } => s.push("$zip exists already and is not a TorrentZip file with the same files"),
+            .BadZip { zip } => s.push("the check of $zip failed, so the .7z file stays"),
+            .Changed => s.push("another program changed it during the conversion"),
+            .Stopped => s.push("stopped before the end"),
+            .Entry { name, fault } => s.push("\"${std.text.from_utf8_lossy(name)}\": $fault"),
+        }
+    }
+}
+
+@derive(Copy)
+pub struct Options {
+    pub strip_directories: bool = false
+    /// Remove the archive when the zip file has all of its files.
+    pub remove: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    /// The zip file was there before, or another program made the same one in the meantime.
+    AlreadyConverted,
+    Converted,
+}
+
+pub fn is_name(path: str) -> bool { std.text.ascii_lower_str(path).ends_with(".7z") }
+
+/// Whether this is a part of a split archive, such as `game.7z.001`.
+pub fn is_part_name(path: str) -> bool {
+    let name = std.text.ascii_lower_str(path)
+    let end = name.len()
+    while end > 0 && name.byte(end - 1) >= '0' && name.byte(end - 1) <= '9' { end -= 1 }
+    end < name.len() && name[..end].ends_with(".7z.")
+}
+
+/// The zip file for the archive at `path`, for which [[is_name]] is true.
+pub fn zip_path(path: str) -> str { "${path[..path.len() - 3]}.zip" }
+
+/// Writes the files of the archive at `path` to [[zip_path]], and never replaces a file there. On a
+/// failure, or when `stopped` answers true before the zip file is complete, no new file stays. When
+/// `path` is a symbolic link, the zip file goes next to the link.
+///
+/// With [[Options.remove]], the zip file is flushed to the disk and every entry of it is unpacked and
+/// compared with the header of the archive, before the archive is removed.
+pub fn convert(
+    path: str, options: Options, report: |bludzip.zip.Event| -> () from { report }, stopped: || -> bool from { stopped },
+) -> Outcome needs { bludzip.Owners, std.sys.Fs } fails { Error, std.sys.IoError } {
+    try { convert_to(zip_path(path), path, options, report, stopped)? } catch {
+        // Reads and writes on an open file fail without a path.
+        std.sys.IoError { kind, path: at } => fail std.sys.IoError { kind, path: if at.is_empty() { path.clone() } else { at } },
+        e => fail e,
+    }
+}
+
+priv fn convert_to(
+    zip: str, path: str, options: Options, report: |bludzip.zip.Event| -> () from { report }, stopped: || -> bool from { stopped },
+) -> Outcome needs { bludzip.Owners, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let is_link = std.sys.Fs.lstat(path)?.kind is .Symlink
+    if is_link && options.remove { fail Error.IsLink }
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let stat = std.sys.Fs.stat_fd(file)?
+    let real_path = if is_link { std.sys.Fs.resolve(path)? } else { path.clone() }
+    let seen = bludzip.zip.Seen.at(real_path, stat)?
+    let source = Source { file, path: real_path, seen, mode: stat.mode.to_u32() & 0xfff, archive: Archive.read(file)? }
+    if options.remove && source.archive.has_spare_bytes { fail Error.SpareBytes }
+
+    let files = source.archive.files
+    let steps = bludzip.zip.plan([f.name.view_of() for f in files], options.strip_directories)
+    for step in steps {
+        if step.duplicate { fail Error.Entry { name: files[step.entry].name.clone(), fault: .Zip { fault: .Duplicate } } }
+    }
+    let entries = [
+        Entry { file: step.entry, name: files[step.entry].name[step.name_from..].to_vec(), content: files[step.entry].content }
+        for step in steps if !step.dropped
+    ]
+    if entries.len() == 0xffff { fail Error.UnsupportedCount }
+
+    if is_there(zip)? {
+        require_same_files(zip, entries, options.strip_directories)?
+        if !options.remove { return .AlreadyConverted }
+    } else {
+        report(.Started)
+        for step in steps { if step.dropped { report(.Dropped { name: files[step.entry].name }) } }
+        for entry in entries { report(.Adding { name: entry.name, old_name: files[entry.file].name, size: entry.size() }) }
+    }
+    let is_made = make(zip, source, entries, options, stopped)?
+    if options.remove {
+        sync_folder_of(zip)
+        if !source.is_unchanged()? { fail Error.Changed }
+        std.sys.Fs.remove(path)?
+    }
+    if is_made { .Converted } else { .AlreadyConverted }
+}
+
+/// The open archive.
+priv struct Source {
+    file: view std.os.Fd
+    path: str
+    seen: bludzip.zip.Seen
+    mode: u32
+    archive: Archive
+}
+
+priv fn Source.is_unchanged(s: Source) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { s.seen.is_still_at(s.path, s.file)? }
+
+/// An entry of the zip file, as the header of the archive describes it.
+priv struct Entry {
+    /// The index in [[Archive.files]].
+    file: u64
+    name: Vec<u8>
+    content: Content
+}
+
+pub fn Entry.size(e: Entry) -> u64 { if e.content is .Data { size, .. } { size } else { 0 } }
+pub fn Entry.crc(e: Entry) -> u32 { if e.content is .Data { crc, .. } { crc } else { 0 } }
+pub fn Entry.folder(e: Entry) -> Option<u64> { if e.content is .Data { folder, .. } { .Some(folder) } else { .None } }
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    // A link counts too, also when it leads nowhere.
+    let _ = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        e => fail e,
+    }
+    true
+}
+
+/// Writes the zip file, and returns false when there is one already. That one must have the same
+/// files, and with [[Options.remove]] also the same bytes as the new one.
+priv fn make(
+    zip: str, source: Source, entries: [Entry], options: Options, stopped: || -> bool from { stopped },
+) -> bool needs { bludzip.Owners, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let folder = std.path.parent(zip) ?? "."
+    let (pid, nonce) = std.sys.Fs.temp_seed("bludzip")
+    let temp = std.path.join(folder, "bludzip-$pid-$nonce.tmp")
+    let target = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .ReadWriteCreateNew, source.mode)?
+    defer std.sys.Fs.close_quiet(move target)
+    let temp_is_there = true
+    defer if temp_is_there { discard(temp) }
+    bludzip.Owners.copy(source.file, target)
+    // The umask can take bits away. Go on when the file system cannot give them back.
+    let _ = try std.sys.set_file_mode(target, source.mode)
+
+    let turns = turns_of(entries)
+    if needs_parking(turns) {
+        let parking = std.path.join(folder, "bludzip-$pid-$nonce-parts.tmp")
+        let parked = std.sys.Fs.open(parking, .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move parked)
+        defer discard(parking)
+        repack(source.archive, Files { source: source.file, target, parking: parked }, entries, turns, stopped)?
+    } else {
+        // Nothing goes through `parking`.
+        repack(source.archive, Files { source: source.file, target, parking: target }, entries, turns, stopped)?
+    }
+    std.sys.Fs.sync(target, if options.remove { .Stable } else { .Ordered })?
+    if options.remove { check_data(zip, target, entries, stopped)? }
+    if stopped() { fail Error.Stopped }
+    if !source.is_unchanged()? { fail Error.Changed }
+
+    match try std.sys.Fs.link_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(zip)) {
+        .Ok(_) => return true,
+        .Err(_) => {},
+    }
+    // The zip file exists now, or the file system has no hard links. Then a tiny window remains
+    // between the next two steps.
+    if is_there(zip)? {
+        require_same_files(zip, entries, options.strip_directories)?
+        if options.remove { require_same_bytes(zip, target, stopped)? }
+        return false
+    }
+    std.sys.Fs.rename(temp, zip)?
+    temp_is_there = false
+    true
+}
+
+/// Fails unless the file at `zip` is a TorrentZip file with these entries.
+priv fn require_same_files(
+    zip: str, entries: [Entry], strip_directories: bool,
+) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let kind = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(zip))).ok()
+    if !(kind is .Some(stat) && stat.kind is .File) { fail Error.OtherZip { zip: zip.clone() } }
+    let file = std.sys.Fs.open(zip, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let found = bludzip.zip.Archive.read(file) catch {
+        std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: zip.clone() },
+        _ => fail Error.OtherZip { zip: zip.clone() },
+    }
+    if !describes(found, entries, strip_directories) { fail Error.OtherZip { zip: zip.clone() } }
+}
+
+/// Fails unless the file at `zip` has the same bytes as the new zip file `made`. The CRC32 values
+/// alone could be the same for other data.
+priv fn require_same_bytes(
+    zip: str, made: std.os.Fd, stopped: || -> bool from { stopped },
+) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let file = std.sys.Fs.open(zip, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.sync(file, .Stable)?
+    let found = std.bytes.Bytes.with_capacity(CHUNK)
+    let wanted = std.bytes.Bytes.with_capacity(CHUNK)
+    let size = std.sys.Fs.size(made)?
+    let at = 0u64
+    while at < size {
+        if stopped() { fail Error.Stopped }
+        let len = std.num.min(CHUNK, size - at)
+        found.clear()
+        wanted.clear()
+        let _ = std.sys.Fs.read_at(file, at, len, mut found)?
+        if std.sys.Fs.read_at(made, at, len, mut wanted)? < len || !std.bytes.eq(found, wanted) { fail Error.BadZip { zip: zip.clone() } }
+        at += len
+    }
+    if std.sys.Fs.size(file)? != size { fail Error.BadZip { zip: zip.clone() } }
+}
+
+/// Whether `zip` is a valid TorrentZip file with exactly these entries. This looks at its central
+/// directory, and not at the data.
+priv fn describes(zip: bludzip.zip.Archive, entries: [Entry], strip_directories: bool) -> bool {
+    if !(zip.status(strip_directories) is .TorrentZip) || zip.entries.len() != entries.len() { return false }
+    for i in 0..entries.len() {
+        let found = zip.entries[i]
+        if !std.bytes.eq(found.name, entries[i].name) || found.size != entries[i].size() || found.crc != entries[i].crc() { return false }
+    }
+    true
+}
+
+/// Unpacks every entry of the new zip file, open as `file`, and compares it with `entries`.
+priv fn check_data(
+    zip: str, file: std.os.Fd, entries: [Entry], stopped: || -> bool from { stopped },
+) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    try {
+        let found = bludzip.zip.Archive.read(file)?
+        // The names have no directories any more when the user wanted that, so both answers agree.
+        if !describes(found, entries, false) { fail Error.BadZip { zip: zip.clone() } }
+        let data: Vec<u8> = []
+        let ends: Vec<u64> = []
+        for i in 0..entries.len() {
+            let reader = found.open(file, i)?
+            reader.fill(mut data)?
+            while !data.is_empty() {
+                if stopped() { fail Error.Stopped }
+                reader.fill(mut data)?
+            }
+            ends.push(reader.end(found.entries[i])?)
+        }
+        found.check_filled(ends)?
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        Error.Stopped => fail Error.Stopped,
+        _ => fail Error.BadZip { zip: zip.clone() },
+    }
+}
+
+/// Makes the name of the new zip file last before the archive goes. Some file systems cannot do
+/// this for a folder, and keep the order of such changes by themselves.
+priv fn sync_folder_of(path: str) needs { std.sys.Fs } {
+    let parent = std.path.parent(path) ?? ""
+    let _ = try {
+        let folder = std.sys.Fs.open(if parent.is_empty() { "." } else { parent }, .Read)?
+        defer std.sys.Fs.close_quiet(move folder)
+        std.sys.Fs.sync(folder, .Stable)?
+    }
+}
+
+priv fn discard(temp: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(temp) }

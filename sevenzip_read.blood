@@ -1,0 +1,637 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+namespace bludzip.sevenzip
+
+/// The limit for the header, packed and unpacked.
+pub const MAX_HEADER: u64 = 64 << 20
+priv const MAX_PACKED_HEADERS: u64 = 4
+/// The limit for the files, and for the streams. A few bytes of a packed header can stand for
+/// millions of them, and each one takes memory.
+pub const MAX_ITEMS: u64 = 1_000_000
+
+priv const SIGNATURE: [u8; 6] = [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]
+priv const START_LEN: u64 = 32
+
+/// The program torrent7z signs an archive with 38 bytes at its end: a checksum of 4 bytes, this
+/// mark, a byte for the version and this name. They hold no data of a file.
+priv const TORRENT7Z_MARK: [u8; 16] = [0xa9, 0x9f, 0xd1, 0x57, 0x08, 0xa9, 0xd7, 0xea, 0x29, 0x64, 0xb2, 0x36, 0x1b, 0x83, 0x52, 0x33]
+priv const TORRENT7Z_NAME: [u8; 17] = b"torrent7z_0.9beta"
+priv const TORRENT7Z_LEN: u64 = 38
+/// A zip entry can have a name of one byte less at most.
+priv const NAME_LIMIT: u64 = 1024
+
+priv const END: u64 = 0x00
+priv const HEADER: u64 = 0x01
+priv const ARCHIVE_PROPERTIES: u64 = 0x02
+priv const ADDITIONAL_STREAMS: u64 = 0x03
+priv const MAIN_STREAMS: u64 = 0x04
+priv const FILES: u64 = 0x05
+priv const PACK_INFO: u64 = 0x06
+priv const UNPACK_INFO: u64 = 0x07
+priv const SUBSTREAMS_INFO: u64 = 0x08
+priv const SIZE: u64 = 0x09
+priv const CRC: u64 = 0x0a
+priv const FOLDER: u64 = 0x0b
+priv const UNPACK_SIZE: u64 = 0x0c
+priv const SUBSTREAM_COUNT: u64 = 0x0d
+priv const EMPTY_STREAM: u64 = 0x0e
+priv const EMPTY_FILE: u64 = 0x0f
+priv const ANTI: u64 = 0x10
+priv const NAMES: u64 = 0x11
+priv const CREATED: u64 = 0x12
+priv const ACCESSED: u64 = 0x13
+priv const MODIFIED: u64 = 0x14
+priv const ATTRIBUTES: u64 = 0x15
+priv const PACKED_HEADER: u64 = 0x17
+priv const PADDING: u64 = 0x19
+
+@derive(Copy, Eq)
+pub enum Coder {
+    Copy,
+    Lzma { lc: u8, lp: u8, pb: u8, dictionary: u64 },
+    Lzma2 { dictionary: u64 },
+}
+
+/// One compressed stream. It can hold the data of several files, one after the other.
+@derive(Copy)
+pub struct Folder {
+    pub coder: Coder
+    pub packed_at: u64
+    pub packed_size: u64
+    pub size: u64
+}
+
+@derive(Copy, Eq)
+pub enum Content {
+    Directory,
+    Empty,
+    /// `size` is not 0.
+    Data { folder: u64, size: u64, crc: u32 },
+}
+
+pub struct File {
+    /// In UTF-8. The name of a directory ends with a slash, and no other name does.
+    pub name: Vec<u8>
+    pub content: Content
+}
+
+pub struct Archive {
+    pub folders: Vec<Folder>
+    /// The files of one folder follow each other, in the order of their data.
+    pub files: Vec<File>
+    /// Some bytes of the file belong to no file in the archive and not to its header.
+    pub has_spare_bytes: bool
+}
+
+@derive(Copy)
+priv struct Part { folder: u64, size: u64, crc: Option<u32> }
+
+priv struct Streams { folders: Vec<Folder>, parts: Vec<Part> }
+
+@derive(Copy)
+priv struct Span { from_byte: u64, to: u64 }
+
+pub fn Archive.read(file: std.os.Fd) -> Archive needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let file_size = std.sys.Fs.size(file)?
+    if file_size < START_LEN { fail Error.NotSevenZip }
+    let start = std.sys.Fs.read_exact_at(file, 0, START_LEN)?
+    if !std.bytes.starts_with(start, SIGNATURE) { fail Error.NotSevenZip }
+    if std.hash.crc32(start.view_of()[12..]) != std.bytes.load_u32_le(start, 8) { fail Error.BadHeader }
+    if start[6] != 0 { fail Error.Unsupported { what: "version ${start[6]} of the 7z format" } }
+    let offset = std.bytes.load_u64_le(start, 12)
+    let size = std.bytes.load_u64_le(start, 20)
+    let crc = std.bytes.load_u32_le(start, 28)
+    if size == 0 {
+        if offset != 0 || crc != 0 { fail Error.BadHeader }
+        return Archive { folders: [], files: [], has_spare_bytes: file_size > START_LEN }
+    }
+    if offset > file_size - START_LEN || size > file_size - START_LEN - offset { fail Error.CutOff }
+    if size > MAX_HEADER { fail Error.HeaderTooLarge }
+
+    let header_at = START_LEN + offset
+    let header = std.sys.Fs.read_exact_at(file, header_at, size)?
+    if std.hash.crc32(header) != crc { fail Error.BadHeader }
+    let used = [Span { from_byte: 0, to: START_LEN }, Span { from_byte: header_at, to: header_at + size }].to_vec()
+    for _ in 0..=MAX_PACKED_HEADERS {
+        let r = std.bytes.Reader.new(header)
+        match number(mut r)? {
+            HEADER => {
+                let (streams, files) = read_header(mut r, header_at)?
+                for it in files {
+                    if it.content is .Data { folder, .. } { used.push(span_of(streams.folders[folder])) }
+                }
+                return Archive { folders: move streams.folders, files, has_spare_bytes: has_spare_bytes(file, mut used, file_size)? }
+            },
+            PACKED_HEADER => {
+                let streams = read_streams(mut r, header_at)?
+                if streams.parts.len() != 1 || streams.folders.len() != 1 || !r.is_empty() { fail Error.BadHeader }
+                used.push(span_of(streams.folders[0]))
+                header = unpack_header(file, streams.folders[0], streams.parts[0].crc)?
+            },
+            _ => fail Error.BadHeader,
+        }
+    }
+    fail Error.Unsupported { what: "a header that is packed more than $MAX_PACKED_HEADERS times" }
+}
+
+priv fn span_of(folder: Folder) -> Span { Span { from_byte: folder.packed_at, to: folder.packed_at + folder.packed_size } }
+
+/// Whether some bytes of the file are in none of the spans, and are not the signature of torrent7z
+/// right after them.
+priv fn has_spare_bytes(
+    file: std.os.Fd, mut used: Vec<Span>, file_size: u64,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    used.sort_by { a, b => a.from_byte.cmp(b.from_byte) }
+    let filled = 0u64
+    for span in used {
+        if span.from_byte > filled { return true }
+        filled = std.num.max(filled, span.to)
+    }
+    if filled == file_size { return false }
+    if file_size - filled != TORRENT7Z_LEN { return true }
+    let rest = std.sys.Fs.read_exact_at(file, filled, TORRENT7Z_LEN)?
+    !std.bytes.starts_with(rest.view_of()[4..], TORRENT7Z_MARK) || !std.bytes.eq(rest.view_of()[21..], TORRENT7Z_NAME)
+}
+
+priv fn unpack_header(file: std.os.Fd, folder: Folder, crc: Option<u32>) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if folder.size > MAX_HEADER { fail Error.HeaderTooLarge }
+    let header: Vec<u8> = []
+    try {
+        let reader = FolderReader.new(folder)?
+        while header.len() < folder.size { header.push_bytes(reader.next(file, CHUNK)?) }
+        reader.check_end(file)?
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        _ => fail Error.BadHeader,
+    }
+    if crc is .Some(wanted) && std.hash.crc32(header) != wanted { fail Error.BadHeader }
+    header
+}
+
+priv fn read_header(mut r: std.bytes.Reader, data_end: u64) -> (Streams, Vec<File>) fails { Error } {
+    let streams = Streams { folders: [], parts: [] }
+    let files: Vec<File> = []
+    let id = number(mut r)?
+    if id == ARCHIVE_PROPERTIES { fail Error.Unsupported { what: "archive properties" } }
+    if id == ADDITIONAL_STREAMS { fail Error.Unsupported { what: "a header with parts in other streams" } }
+    if id == MAIN_STREAMS {
+        streams = read_streams(mut r, data_end)?
+        id = number(mut r)?
+    }
+    if id == FILES {
+        files = read_files(mut r, streams.parts)?
+        id = number(mut r)?
+    } else if !streams.parts.is_empty() {
+        fail Error.BadHeader
+    }
+    if id != END || !r.is_empty() { fail Error.BadHeader }
+    (streams, files)
+}
+
+priv fn byte(mut r: std.bytes.Reader) -> u8 fails { Error } {
+    let .Some(b) = r.u8() else { fail Error.BadHeader }
+    b
+}
+
+/// The first byte says with its leading ones how many bytes follow. The bits after them are the
+/// highest ones of the number.
+priv fn number(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let first = byte(mut r)?
+    let value = 0u64
+    for i in 0..8u64 {
+        let mask = 0x80u8 >> i.to_u8()
+        if first & mask == 0 { return value | (first & (mask - 1)).to_u64() << (8 * i) }
+        value |= byte(mut r)?.to_u64() << (8 * i)
+    }
+    value
+}
+
+/// Reads how many items follow. Each item takes a byte or more, so a larger number is wrong.
+priv fn count(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let n = number(mut r)?
+    if n > r.remaining() { fail Error.BadHeader }
+    require_few(n)?
+    n
+}
+
+priv fn require_few(n: u64) fails { Error } {
+    if n > MAX_ITEMS { fail Error.Unsupported { what: "more than $MAX_ITEMS files or streams" } }
+}
+
+priv fn expect(mut r: std.bytes.Reader, id: u64) fails { Error } {
+    if number(mut r)? != id { fail Error.BadHeader }
+}
+
+priv fn bits(mut r: std.bytes.Reader, len: u64) -> Vec<bool> fails { Error } {
+    let .Some(packed) = r.take((len + 7) / 8) else { fail Error.BadHeader }
+    [packed[i / 8] & (0x80u8 >> (i % 8).to_u8()) != 0 for i in 0..len]
+}
+
+priv fn bits_or_all(mut r: std.bytes.Reader, len: u64) -> Vec<bool> fails { Error } {
+    if byte(mut r)? == 0 { bits(mut r, len)? } else { Vec.filled(len, true) }
+}
+
+priv fn crcs(mut r: std.bytes.Reader, len: u64) -> Vec<Option<u32>> fails { Error } {
+    let out: Vec<Option<u32>> = []
+    for is_defined in bits_or_all(mut r, len)? { out.push(if is_defined { .Some(word(mut r)?) } else { .None }) }
+    out
+}
+
+priv fn word(mut r: std.bytes.Reader) -> u32 fails { Error } {
+    let .Some(n) = r.u32_le() else { fail Error.BadHeader }
+    n
+}
+
+/// `data_end` is where the header starts in the file. All packed streams are before it.
+priv fn read_streams(mut r: std.bytes.Reader, data_end: u64) -> Streams fails { Error } {
+    let packed: Vec<Span> = []
+    let folders: Vec<Folder> = []
+    let folder_crcs: Vec<Option<u32>> = []
+    let id = number(mut r)?
+    if id == PACK_INFO {
+        packed = read_pack_info(mut r, data_end)?
+        id = number(mut r)?
+    }
+    if id == UNPACK_INFO {
+        folders = read_folders(mut r, packed)?
+        folder_crcs = Vec.filled(folders.len(), .None)
+        id = number(mut r)?
+        if id == CRC {
+            folder_crcs = crcs(mut r, folders.len())?
+            id = number(mut r)?
+        }
+        if id != END { fail Error.BadHeader }
+        id = number(mut r)?
+    }
+    let parts = [Part { folder: i, size: folders[i].size, crc: folder_crcs[i] } for i in 0..folders.len()]
+    if id == SUBSTREAMS_INFO {
+        parts = read_parts(mut r, folders, folder_crcs)?
+        id = number(mut r)?
+    }
+    if id != END { fail Error.BadHeader }
+    Streams { folders, parts }
+}
+
+priv fn read_pack_info(mut r: std.bytes.Reader, data_end: u64) -> Vec<Span> fails { Error } {
+    let offset = number(mut r)?
+    let len = count(mut r)?
+    if offset > data_end - START_LEN { fail Error.BadHeader }
+    let packed: Vec<Span> = []
+    let at = START_LEN + offset
+    let id = number(mut r)?
+    if id == SIZE {
+        for _ in 0..len {
+            let size = number(mut r)?
+            if size > data_end - at { fail Error.BadHeader }
+            packed.push(Span { from_byte: at, to: at + size })
+            at += size
+        }
+        id = number(mut r)?
+    }
+    if id == CRC {
+        // 7-Zip does not look at these either. Each file has a CRC32 of its own.
+        let _ = crcs(mut r, len)?
+        id = number(mut r)?
+    }
+    if id != END || packed.len() != len { fail Error.BadHeader }
+    packed
+}
+
+priv fn read_folders(mut r: std.bytes.Reader, packed: [Span]) -> Vec<Folder> fails { Error } {
+    expect(mut r, FOLDER)?
+    let len = count(mut r)?
+    if byte(mut r)? != 0 { fail Error.Unsupported { what: "a header with parts in other streams" } }
+    let coders: Vec<Coder> = []
+    for _ in 0..len { coders.push(read_coder(mut r)?) }
+    // Each folder has one coder, and that one takes one packed stream.
+    if len > packed.len() { fail Error.BadHeader }
+    expect(mut r, UNPACK_SIZE)?
+    let folders: Vec<Folder> = []
+    for i in 0..len {
+        let folder = Folder { coder: coders[i], packed_at: packed[i].from_byte, packed_size: packed[i].to - packed[i].from_byte, size: number(mut r)? }
+        if folder.coder is .Copy && folder.size != folder.packed_size { fail Error.BadHeader }
+        folders.push(folder)
+    }
+    folders
+}
+
+priv const COPY: u64 = 0
+priv const LZMA2: u64 = 0x21
+priv const LZMA: u64 = 0x03_0101
+priv const AES: u64 = 0x06f1_0701
+
+/// Reads the coders of a folder and refuses all but a single one that the decoder knows. The
+/// message names the coder that is in the way. That is not the last one: in a folder with a filter
+/// and LZMA, it is the filter.
+priv fn read_coder(mut r: std.bytes.Reader) -> Coder fails { Error } {
+    let len = count(mut r)?
+    if len == 0 { fail Error.BadHeader }
+    let coder: Option<Coder> = .None
+    let other: Option<u64> = .None
+    for _ in 0..len {
+        let flags = byte(mut r)?
+        if flags & 0xc0 != 0 || flags & 0xf > 8 { fail Error.BadHeader }
+        let id = 0u64
+        for _ in 0..flags & 0xf { id = id << 8 | byte(mut r)?.to_u64() }
+        if flags & 0x10 != 0 {
+            let inputs = number(mut r)?
+            let outputs = number(mut r)?
+            if (id == COPY || id == LZMA || id == LZMA2) && (inputs != 1 || outputs != 1) { fail Error.BadHeader }
+        }
+        let properties_len = if flags & 0x20 != 0 { number(mut r)? } else { 0 }
+        let .Some(properties) = r.take(properties_len) else { fail Error.BadHeader }
+        match id {
+            COPY => coder = .Some(.Copy),
+            LZMA => coder = .Some(lzma_of(properties)?),
+            LZMA2 => coder = .Some(lzma2_of(properties)?),
+            _ => if other != .Some(AES) { other = .Some(id) },
+        }
+    }
+    if other is .Some(id) { fail Error.Unsupported { what: name_of_method(id) } }
+    if len > 1 { fail Error.Unsupported { what: "data that is compressed more than once" } }
+    let .Some(only) = coder else { fail Error.BadHeader }
+    only
+}
+
+priv fn lzma_of(properties: [u8]) -> Coder fails { Error } {
+    if properties.len() != 5 || properties[0] >= 9 * 5 * 5 { fail Error.BadHeader }
+    let packed = properties[0]
+    .Lzma {
+        lc: packed % 9, lp: packed / 9 % 5, pb: packed / 45,
+        dictionary: allowed_dictionary(std.bytes.load_u32_le(properties, 1).to_u64())?,
+    }
+}
+
+priv fn lzma2_of(properties: [u8]) -> Coder fails { Error } {
+    if properties.len() != 1 || properties[0] > 40 { fail Error.BadHeader }
+    let step = properties[0].to_u64()
+    let dictionary = if step == 40 { 0xffff_ffffu64 } else { (2 | step & 1) << (step / 2 + 11) }
+    .Lzma2 { dictionary: allowed_dictionary(dictionary)? }
+}
+
+priv fn allowed_dictionary(size: u64) -> u64 fails { Error } {
+    if size > bludzip.lzma.MAX_DICTIONARY { fail Error.Unsupported { what: "a dictionary of more than 1 GiB" } }
+    size
+}
+
+priv fn name_of_method(id: u64) -> str {
+    match id {
+        AES => "encryption",
+        0x03 => "the filter Delta",
+        0x04 | 0x0303_0103 => "the filter BCJ",
+        0x0303_011b => "the filter BCJ2",
+        0x05 | 0x0303_0205 => "the filter PPC",
+        0x06 | 0x0303_0401 => "the filter IA64",
+        0x07 | 0x0303_0501 => "the filter ARM",
+        0x08 | 0x0303_0701 => "the filter ARMT",
+        0x09 | 0x0303_0805 => "the filter SPARC",
+        0x0a => "the filter ARM64",
+        0x0b => "the filter RISCV",
+        0x02_0302 => "the filter Swap2",
+        0x02_0304 => "the filter Swap4",
+        0x03_0401 => "the method PPMd",
+        0x04_0108 => "the method Deflate",
+        0x04_0109 => "the method Deflate64",
+        0x04_0202 => "the method BZip2",
+        0x04f7_1101 => "the method Zstandard",
+        0x04f7_1102 => "the method Brotli",
+        0x04f7_1104 => "the method LZ4",
+        _ => {
+            let hex: Vec<u8> = []
+            hex.push_hex(id, 8, .Upper)
+            "the method ${std.text.from_utf8_lossy(hex)}"
+        },
+    }
+}
+
+priv fn read_parts(mut r: std.bytes.Reader, folders: [Folder], folder_crcs: [Option<u32>]) -> Vec<Part> fails { Error } {
+    let lens = Vec.filled(folders.len(), 1u64)
+    let id = number(mut r)?
+    if id == SUBSTREAM_COUNT {
+        let total = 0u64
+        for len in mut lens {
+            len = count(mut r)?
+            total += len
+            if total > folders.len() + r.remaining() { fail Error.BadHeader }
+            require_few(total)?
+        }
+        id = number(mut r)?
+    }
+    let has_sizes = id == SIZE
+    let parts: Vec<Part> = []
+    for i in 0..folders.len() {
+        if lens[i] == 0 { continue }
+        if lens[i] > 1 && !has_sizes { fail Error.BadHeader }
+        // The last size is not in the header, because it is the rest of the folder.
+        let left = folders[i].size
+        for _ in 1..lens[i] {
+            let size = number(mut r)?
+            if size > left { fail Error.BadHeader }
+            left -= size
+            parts.push(Part { folder: i, size, crc: .None })
+        }
+        parts.push(Part { folder: i, size: left, crc: if lens[i] == 1 { folder_crcs[i] } else { .None } })
+    }
+    if has_sizes { id = number(mut r)? }
+    if id == CRC {
+        // A file that is alone in a folder with a CRC32 has no second one here.
+        let open = [i for i in 0..parts.len() if parts[i].crc.is_none()]
+        let found = crcs(mut r, open.len())?
+        for k in 0..open.len() { parts[open[k]].crc = found[k] }
+        id = number(mut r)?
+    }
+    if id != END { fail Error.BadHeader }
+    parts
+}
+
+priv const ATTRIBUTE_LINK: u32 = 0x400
+priv const ATTRIBUTE_UNIX: u32 = 0x8000
+priv const UNIX_KIND: u32 = 0xf000
+priv const UNIX_LINK: u32 = 0xa000
+priv const UNIX_FILE: u32 = 0x8000
+priv const UNIX_DIRECTORY: u32 = 0x4000
+
+priv fn read_files(mut r: std.bytes.Reader, parts: [Part]) -> Vec<File> fails { Error } {
+    let len = count(mut r)?
+    let names: Option<Vec<Vec<u8>>> = .None
+    let without_data = Vec.filled(len, false)
+    let without_data_len = 0u64
+    let is_file: Vec<bool> = []
+    let is_anti: Vec<bool> = []
+    let attributes: Vec<u32> = []
+    let id = number(mut r)?
+    while id != END {
+        let size = number(mut r)?
+        let .Some(body) = r.take(size) else { fail Error.BadHeader }
+        let field = std.bytes.Reader.new(body)
+        match id {
+            EMPTY_STREAM => {
+                without_data = bits(mut field, len)?
+                without_data_len = [1u64 for it in without_data if it].len()
+            },
+            EMPTY_FILE => is_file = bits(mut field, without_data_len)?,
+            ANTI => is_anti = bits(mut field, without_data_len)?,
+            NAMES => {
+                refuse_external(mut field)?
+                let found: Vec<Vec<u8>> = []
+                for _ in 0..len { found.push(read_name(mut field)?) }
+                names = .Some(found)
+            },
+            ATTRIBUTES => {
+                let is_defined = bits_or_all(mut field, len)?
+                refuse_external(mut field)?
+                attributes.clear()
+                for defined in is_defined { attributes.push(if defined { word(mut field)? } else { 0 }) }
+            },
+            // A TorrentZip file has no times.
+            CREATED | ACCESSED | MODIFIED | PADDING => { let _ = field.take(field.remaining()) },
+            _ => fail Error.Unsupported { what: "the file property $id" },
+        }
+        if !field.is_empty() { fail Error.BadHeader }
+        id = number(mut r)?
+    }
+    if len - without_data_len != parts.len() { fail Error.BadHeader }
+    if len == 0 { return [] }
+    let .Some(found) = names else { fail Error.BadName }
+
+    let files: Vec<File> = []
+    let empty = 0u64
+    for i in 0..len {
+        let name = found[i].clone()
+        let attribute = if attributes.is_empty() { 0 } else { attributes[i] }
+        if fault_of(attribute) is .Some(fault) { fail Error.Entry { name, fault } }
+        let is_directory = false
+        let content: Content = .Empty
+        if without_data[i] {
+            if !is_anti.is_empty() && is_anti[empty] { fail Error.Entry { name, fault: .AntiItem } }
+            is_directory = is_file.is_empty() || !is_file[empty]
+            empty += 1
+        } else {
+            let part = parts[i - empty]
+            let .Some(crc) = part.crc else { fail Error.Entry { name, fault: .NoCrc } }
+            if part.size > 0 {
+                content = .Data { folder: part.folder, size: part.size, crc }
+            } else if crc != 0 {
+                fail Error.Entry { name, fault: .Zip { fault: .BadCrc } }
+            }
+        }
+        let has_slash = name[name.len() - 1] == '/'
+        if is_directory {
+            content = .Directory
+            if !has_slash { name.push('/') }
+        } else if has_slash {
+            fail Error.Entry { name, fault: .NamedLikeDirectory }
+        }
+        if name.len() >= NAME_LIMIT { fail Error.BadName }
+        files.push(File { name, content })
+    }
+    files
+}
+
+priv fn refuse_external(mut field: std.bytes.Reader) fails { Error } {
+    if byte(mut field)? != 0 { fail Error.Unsupported { what: "a header with parts in other streams" } }
+}
+
+priv fn read_name(mut field: std.bytes.Reader) -> Vec<u8> fails { Error } {
+    let units: Vec<u16> = []
+    while true {
+        let .Some(unit) = field.u16_le() else { fail Error.BadHeader }
+        if unit == 0 { break }
+        units.push(unit)
+    }
+    if units.is_empty() { fail Error.BadName }
+    std.bytes.of_str(std.sys.utf16_slice_to_utf8(units) catch { _ => fail Error.BadName })
+}
+
+priv fn fault_of(attribute: u32) -> Option<Fault> {
+    let kind = attribute >> 16 & UNIX_KIND
+    if kind == UNIX_LINK || attribute & ATTRIBUTE_LINK != 0 { return .Some(.SymbolicLink) }
+    let is_special = attribute & ATTRIBUTE_UNIX != 0 && kind != 0 && kind != UNIX_FILE && kind != UNIX_DIRECTORY
+    if is_special { .Some(.SpecialFile) } else { .None }
+}
+
+/// Unpacks one folder from its start to its end. Each call needs the file of the archive.
+pub struct FolderReader {
+    priv packed_at: u64
+    priv packed_left: u64
+    /// `.None` for a folder that is stored.
+    priv decoder: Option<bludzip.lzma.Decoder>
+    priv input: std.bytes.Bytes
+    priv input_used: u64
+    priv chunk: Vec<u8> = []
+    priv chunk_used: u64 = 0
+    /// How many bytes [[FolderReader.next]] did not give yet.
+    priv left: u64
+}
+
+pub fn FolderReader.new(folder: Folder) -> FolderReader fails { bludzip.zip.Fault } {
+    let decoder: Option<bludzip.lzma.Decoder> = try {
+        match folder.coder {
+            .Copy => .None,
+            .Lzma { lc, lp, pb, dictionary } => .Some(bludzip.lzma.Decoder.lzma(lc, lp, pb, dictionary, folder.size)?),
+            .Lzma2 { dictionary } => .Some(bludzip.lzma.Decoder.lzma2(dictionary, folder.size)?),
+        }
+    } catch { _ => fail bludzip.zip.Fault.BadData }
+    FolderReader {
+        packed_at: folder.packed_at, packed_left: folder.packed_size, decoder,
+        input: std.bytes.Bytes.with_capacity(CHUNK), input_used: 0, left: folder.size,
+    }
+}
+
+/// The next bytes of the folder, one or more and at most `most`. After a failure the reader is of no
+/// use.
+pub fn FolderReader.next(
+    mut r: FolderReader, file: std.os.Fd, most: u64,
+) -> [u8] from { r } needs { std.sys.Fs } fails { bludzip.zip.Fault, std.sys.IoError } {
+    if r.chunk_used == r.chunk.len() {
+        r.fill(file)?
+        if r.chunk.is_empty() { fail bludzip.zip.Fault.Truncated }
+    }
+    let start = r.chunk_used
+    r.chunk_used += std.num.min(most, r.chunk.len() - start)
+    r.left -= r.chunk_used - start
+    r.chunk[start..r.chunk_used]
+}
+
+/// Fails when the folder has given all its data, but its packed stream does not end there.
+pub fn FolderReader.check_end(mut r: FolderReader, file: std.os.Fd) needs { std.sys.Fs } fails { bludzip.zip.Fault, std.sys.IoError } {
+    if r.left > 0 { return }
+    r.fill(file)?
+    if !r.chunk.is_empty() { fail bludzip.zip.Fault.BadData }
+}
+
+/// Replaces the chunk with the next [[CHUNK]] bytes, or with fewer at the end of the folder. An
+/// empty one says that the packed stream ended as it must.
+priv fn FolderReader.fill(mut r: FolderReader, file: std.os.Fd) needs { std.sys.Fs } fails { bludzip.zip.Fault, std.sys.IoError } {
+    let chunk = std.mem.take(mut r.chunk)
+    chunk.clear()
+    if r.decoder.take() is .Some(decoder) {
+        while chunk.len() < CHUNK {
+            if r.input_used == r.input.len() && r.packed_left > 0 { r.load(file)? }
+            let has_all_input = r.input_used == r.input.len() && r.packed_left == 0
+            if has_all_input && decoder.is_finished() { break }
+            let before = chunk.len()
+            let used = decoder.decode(r.input.view_range(r.input_used, r.input.len()), r.packed_left == 0, CHUNK - before, mut chunk) catch {
+                bludzip.lzma.Error.Truncated => fail bludzip.zip.Fault.Truncated,
+                _ => fail bludzip.zip.Fault.BadData,
+            }
+            r.input_used += used
+            if used == 0 && chunk.len() == before { fail bludzip.zip.Fault.BadData }
+        }
+        r.decoder = .Some(move decoder)
+    } else {
+        r.load(file)?
+        chunk.push_bytes(r.input)
+    }
+    r.chunk = move chunk
+    r.chunk_used = 0
+}
+
+priv fn FolderReader.load(mut r: FolderReader, file: std.os.Fd) needs { std.sys.Fs } fails { bludzip.zip.Fault, std.sys.IoError } {
+    r.input.clear()
+    r.input_used = 0
+    let want = std.num.min(CHUNK, r.packed_left)
+    if std.sys.Fs.read_at(file, r.packed_at, want, mut r.input)? < want { fail bludzip.zip.Fault.Truncated }
+    r.packed_at += want
+    r.packed_left -= want
+}

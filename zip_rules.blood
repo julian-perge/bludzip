@@ -19,6 +19,9 @@ pub struct Step {
     /// The new name is the old name from this byte on.
     pub name_from: u64
     pub dropped: bool
+    /// The step before this one has the same name. Like trrntzip, the caller refuses such an
+    /// archive, also when it is an empty directory of which the first one was dropped.
+    pub duplicate: bool = false
 }
 
 /// Gives the same answer as trrntzip, which does not look at the local headers or at the data.
@@ -36,18 +39,17 @@ pub fn Archive.status(archive: Archive, strip_directories: bool = false) -> Stat
     let needless = if strip_directories {
         entries.any { e => e.name.contains('/') }
     } else {
-        find_implied(entries).contains(true)
+        find_implied([e.name.view_of() for e in entries]).contains(true)
     }
     if needless { .NeedlessDirectories } else { .TorrentZip }
 }
 
-/// The entries in the order of the new archive.
-pub fn Archive.plan(archive: Archive, strip_directories: bool = false) -> Vec<Step> {
-    let entries = archive.entries
-    let implied = find_implied(entries)
+/// The entries of an archive with these names, in the order of the new archive. No name is empty.
+pub fn plan(names: [[u8]], strip_directories: bool) -> Vec<Step> {
+    let implied = find_implied(names)
     let steps: Vec<Step> = []
-    for i in 0..entries.len() {
-        let name = entries[i].name
+    for i in 0..names.len() {
+        let name = names[i]
         if strip_directories {
             let slash = std.bytes.rfind_byte(name, '/')
             let name_from = if slash is .Some(at) { at + 1 } else { 0 }
@@ -61,23 +63,28 @@ pub fn Archive.plan(archive: Archive, strip_directories: bool = false) -> Vec<St
         }
     }
     steps.sort_by { a, b =>
-        let left = entries[a.entry].name
-        let right = entries[b.entry].name
+        let left = names[a.entry]
+        let right = names[b.entry]
         match compare(left[a.name_from..], right[b.name_from..]) {
             .Equal => compare(left, right),
             other => other,
         }
     }
+    for i in 1..steps.len() {
+        let before = names[steps[i - 1].entry][steps[i - 1].name_from..]
+        let name = names[steps[i].entry][steps[i].name_from..]
+        steps[i].duplicate = !steps[i].dropped && std.bytes.eq(name, before)
+    }
     steps
 }
 
-priv fn find_implied(entries: [Entry]) -> Vec<bool> {
-    let byte_order = [i for i in 0..entries.len()]
-    byte_order.sort_by { a, b => std.bytes.cmp(entries[a].name, entries[b].name) }
-    let implied = Vec.filled(entries.len(), false)
+priv fn find_implied(names: [[u8]]) -> Vec<bool> {
+    let byte_order = [i for i in 0..names.len()]
+    byte_order.sort_by { a, b => std.bytes.cmp(names[a], names[b]) }
+    let implied = Vec.filled(names.len(), false)
     for i in 1..byte_order.len() {
         let entry = byte_order[i - 1]
-        implied[entry] = is_implied_by_next(entries[entry].name, entries[byte_order[i]].name)
+        implied[entry] = is_implied_by_next(names[entry], names[byte_order[i]])
     }
     implied
 }
