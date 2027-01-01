@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+// Copyright (C) 2005 - 2024 TorrentZip Team (StatMat, shindakun,
+// Ultrasubmarine, r3nh03k, goosecreature, gordonj, 0-wiz-0, A.Miller)
+//
+// Ported to Blood from zip.c of minizip 1.1, and changed on the way. The notice of minizip:
+//
+// Copyright (C) 1998-2010 Gilles Vollant
+// Modifications for Zip64 support, Copyright (C) 2009-2010 Mathias Svensson
+//
+// This software is provided 'as-is', without any express or implied
+// warranty.  In no event will the authors be held liable for any damages
+// arising from the use of this software.
+//
+// Permission is granted to anyone to use this software for any purpose,
+// including commercial applications, and to alter it and redistribute it
+// freely, subject to the following restrictions:
+//
+// 1. The origin of this software must not be misrepresented; you must not
+//    claim that you wrote the original software. If you use this software
+//    in a product, an acknowledgment in the product documentation would be
+//    appreciated but is not required.
+// 2. Altered source versions must be plainly marked as such, and must not be
+//    misrepresented as being the original software.
+// 3. This notice may not be removed or altered from any source distribution.
+namespace bludzip.zip
+
+priv const LOCAL_SIG: u32 = 0x0403_4b50
+priv const CENTRAL_SIG: u32 = 0x0201_4b50
+priv const END_SIG: u32 = 0x0605_4b50
+priv const END64_SIG: u32 = 0x0606_4b50
+priv const LOCATOR64_SIG: u32 = 0x0706_4b50
+
+/// A 32-bit field that holds this value, or a larger one, has its number in a zip64 record.
+priv const LIMIT32: u64 = 0xffff_ffff
+priv const LIMIT16: u64 = 0xffff
+
+priv const LOCAL_LEN: u64 = 30
+priv const LOCAL_ZIP64_LEN: u64 = 20
+priv const SEAL: [u8; 14] = b"TORRENTZIPPED-"
+
+/// The flags, the method and the date of every entry: maximum compression, deflate,
+/// 1996-12-24 23:32:00.
+priv const FLAGS: u16 = 2
+priv const DEFLATED: u16 = 8
+priv const DOS_TIME: u16 = 0xbc00
+priv const DOS_DATE: u16 = 0x2198
+priv const NO_COMMENT_DISK_OR_ATTRIBUTES: [u8; 10] = [0; 10]
+
+priv struct OpenEntry {
+    name: Vec<u8>
+    header_at: u64
+    data_at: u64
+    zip64: bool
+}
+
+/// Writes a TorrentZip file from compressed entries: `start`, `write` and `finish_entry` for each
+/// entry in canonical order, then `finish`. Only the central directory stays in memory.
+pub struct Writer {
+    priv file: view std.os.Fd
+    priv at: u64
+    priv entry: Option<OpenEntry>
+    priv central: Vec<u8>
+    priv count: u64
+}
+
+pub fn Writer.new(file: view std.os.Fd) -> Writer from { file } {
+    Writer { file, at: 0, entry: .None, central: [], count: 0 }
+}
+
+/// Starts an entry of `size` uncompressed bytes. Its header is written by [[Writer.finish_entry]].
+pub fn Writer.start(mut w: Writer, name: [u8], size: u64) {
+    let zip64 = size >= LIMIT32
+    let data_at = w.at + LOCAL_LEN + name.len() + if zip64 { LOCAL_ZIP64_LEN } else { 0 }
+    w.entry = .Some(OpenEntry { name: name.to_vec(), header_at: w.at, data_at, zip64 })
+    w.at = data_at
+}
+
+pub fn Writer.write(mut w: Writer, packed: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.at += std.sys.Fs.write_at(w.file, w.at, packed)?
+}
+
+pub fn Writer.finish_entry(mut w: Writer, crc: u32, size: u64) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let .Some(entry) = std.mem.replace(mut w.entry, .None) else { return }
+    let packed = w.at - entry.data_at
+    if !entry.zip64 && std.num.max(packed, size) >= LIMIT32 { fail Fault.PackedTooLarge }
+
+    let local: Vec<u8> = []
+    local.push_u32_le(LOCAL_SIG)
+    local.push_u16_le(if entry.zip64 { 45 } else { 20 })
+    push_common(mut local, crc, if entry.zip64 { LIMIT32 } else { packed }, if entry.zip64 { LIMIT32 } else { size }, entry.name)
+    local.push_u16_le(if entry.zip64 { LOCAL_ZIP64_LEN.to_u16() } else { 0 })
+    local.push_bytes(entry.name)
+    if entry.zip64 { push_zip64(mut local, [size, packed]) }
+    let _ = std.sys.Fs.write_at(w.file, entry.header_at, local)?
+
+    let large = [n for n in [size, packed, entry.header_at] if n >= LIMIT32]
+    w.central.push_u32_le(CENTRAL_SIG)
+    w.central.push_u16_le(0)
+    w.central.push_u16_le(if large.is_empty() { 20 } else { 45 })
+    push_common(mut w.central, crc, packed, size, entry.name)
+    w.central.push_u16_le(if large.is_empty() { 0 } else { (4 + 8 * large.len()).to_u16() })
+    w.central.push_bytes(NO_COMMENT_DISK_OR_ATTRIBUTES)
+    w.central.push_u32_le(clamp32(entry.header_at))
+    w.central.push_bytes(entry.name)
+    if !large.is_empty() { push_zip64(mut w.central, large) }
+    w.count += 1
+}
+
+/// Writes the central directory and the comment that seals it, and returns the file size.
+pub fn Writer.finish(mut w: Writer) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let central_at = w.at
+    let central_size = w.central.len()
+    let crc = std.hash.crc32(w.central)
+    w.at += std.sys.Fs.write_at(w.file, w.at, w.central)?
+
+    let tail: Vec<u8> = []
+    if central_at >= LIMIT32 || w.count >= LIMIT16 {
+        let end64_at = w.at
+        tail.push_u32_le(END64_SIG)
+        tail.push_u64_le(44)
+        tail.push_u16_le(45)
+        tail.push_u16_le(45)
+        tail.push_u64_le(0)
+        tail.push_u64_le(w.count)
+        tail.push_u64_le(w.count)
+        tail.push_u64_le(central_size)
+        tail.push_u64_le(central_at)
+        tail.push_u32_le(LOCATOR64_SIG)
+        tail.push_u32_le(0)
+        tail.push_u64_le(end64_at)
+        tail.push_u32_le(1)
+    }
+    let count16 = std.num.min(w.count, LIMIT16).to_u16()
+    tail.push_u32_le(END_SIG)
+    tail.push_u32_le(0)
+    tail.push_u16_le(count16)
+    tail.push_u16_le(count16)
+    tail.push_u32_le(clamp32(central_size))
+    tail.push_u32_le(clamp32(central_at))
+    tail.push_u16_le((SEAL.len() + 8).to_u16())
+    tail.push_bytes(SEAL)
+    tail.push_hex(crc.to_u64(), 8, .Upper)
+    w.write(tail)?
+    w.at
+}
+
+priv fn push_common(mut out: Vec<u8>, crc: u32, packed: u64, size: u64, name: [u8]) {
+    out.push_u16_le(FLAGS)
+    out.push_u16_le(DEFLATED)
+    out.push_u16_le(DOS_TIME)
+    out.push_u16_le(DOS_DATE)
+    out.push_u32_le(crc)
+    out.push_u32_le(clamp32(packed))
+    out.push_u32_le(clamp32(size))
+    out.push_u16_le(name.len().to_u16())
+}
+
+priv fn push_zip64(mut out: Vec<u8>, fields: [u64]) {
+    out.push_u16_le(1)
+    out.push_u16_le((8 * fields.len()).to_u16())
+    for n in fields { out.push_u64_le(n) }
+}
+
+priv fn clamp32(n: u64) -> u32 { std.num.min(n, LIMIT32).to_u32() }

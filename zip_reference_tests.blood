@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+
+/// Set `BLUDZIP_TRRNTZIP` to the path of a trrntzip program to compare every result with it.
+namespace bludzip.zip
+
+priv const ROUNDS: u64 = 400
+
+priv fn random_name(mut rng: std.rand.Rng) -> Vec<u8> {
+    let parts = ["a", "A", "b", "B", "ab", "aB", "_", "-", "[", "\\", "a\\b", "\u{e9}", "\u{c9}", " ", "a.b"]
+    let name: Vec<u8> = []
+    for _ in 0..rng.below(3) {
+        name.push_bytes(parts[rng.below(parts.len())])
+        name.push('/')
+    }
+    if name.is_empty() || rng.below(3) > 0 { name.push_bytes(parts[rng.below(parts.len())]) }
+    name
+}
+
+priv fn random_items(mut rng: std.rand.Rng) -> Vec<Item> {
+    let items: Vec<Item> = []
+    for _ in 0..rng.below(9) {
+        let name = random_name(mut rng)
+        let data = if name[name.len() - 1] == '/' { [] } else { sample(rng.below(200)) }
+        let method = if rng.below(2) == 0 { 8u16 } else { 0u16 }
+        items.push(Item { name, data, method, flags: if rng.below(4) == 0 { 8 } else { 0 }, wide: rng.below(4) == 0 })
+    }
+    items
+}
+
+priv fn sealed(items: [Item]) -> Vec<u8> fails { Fault, std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        let file = std.sys.Fs.open("out.zip", .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        write_sealed(file, items)?
+        std.sys.Fs.read("out.zip")?
+    }
+}
+
+priv fn write_sealed(file: std.os.Fd, items: [Item]) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let writer = Writer.new(file)
+    for item in items {
+        writer.start(item.name, item.data.len())
+        writer.write(std.compress.deflate.deflate(item.data))?
+        writer.finish_entry(std.hash.crc32(item.data), item.data.len())?
+    }
+    let _ = writer.finish()?
+}
+
+priv fn compare_with(program: str, input: [u8], strip_directories: bool, got: Run) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.new()?
+    defer std.test.TempDir.close_quiet(move dir)
+    let path = dir.join("in.zip")?
+    std.sys.Fs.write(path, input.to_vec())?
+    let command = std.sys.command(program)
+    command.cwd = dir.path()
+    command.args = ["-g", "-l", "-e"]
+    if strip_directories { command.args.push("-d") }
+    command.args.push("in.zip")
+    let run = std.sys.run_bytes(command, 1_000_000)?
+    assert std.sys.Fs.read(path)? == got.bytes
+    assert std.text.from_utf8_lossy(run.stderr).contains("There were problems") == got.outcome.is_none()
+    assert std.text.from_utf8_lossy(run.stdout).contains("Skipping, already") == (got.outcome == .Some(.AlreadyTorrentZip))
+}
+
+test "converts random archives once, like trrntzip" (seed: u64) {
+    provide { std.sys.Host } {
+        let reference = std.sys.Env.var("BLUDZIP_TRRNTZIP")
+        let rng = std.rand.seeded(seed)
+        let skipped = 0u64
+        let refused = 0u64
+        for round in 0..ROUNDS {
+            let items = random_items(mut rng)
+            let input = if round % 2 == 0 { archive_of(items, rng.below(3) == 0) } else { sealed(items)? }
+            let strip_directories = rng.below(4) == 0
+            let got = converted(input, strip_directories: strip_directories)?
+            if reference is .Some(program) { compare_with(program, input, strip_directories, got)? }
+            match got.outcome {
+                .None => refused += 1,
+                .Some(.AlreadyTorrentZip) => skipped += 1,
+                .Some(.Rewritten { .. }) => {
+                    let again = converted(got.bytes, strip_directories: strip_directories)?
+                    assert again.outcome == .Some(.AlreadyTorrentZip)
+                },
+            }
+        }
+        assert skipped > 10 && refused > 10 && skipped + refused < ROUNDS - 100
+    }
+}

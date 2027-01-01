@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+// Copyright (C) 2005 - 2024 TorrentZip Team (StatMat, shindakun,
+// Ultrasubmarine, r3nh03k, goosecreature, gordonj, 0-wiz-0, A.Miller)
+
+/// Reads zip files and rewrites them as TorrentZip files, with the bytes that trrntzip writes.
+/// File data goes through in chunks, so memory grows with the number of entries only.
+///
+/// It refuses what trrntzip refuses. It also refuses these inputs, from which trrntzip makes a zip
+/// with other contents and reports success:
+/// - an entry that ends before its size is reached
+/// - an entry in bzip2 format, of which trrntzip keeps the compressed bytes as the file
+/// - a name with a NUL byte, which trrntzip cuts off there
+/// - a name that differs between the local header and the central directory
+/// - a central directory with more entries than the end record counts
+/// - an archive with other data in front, such as the inner zip of a zip file that is cut off
+/// - an archive that is cut off inside its end record
+///
+/// RomVault also writes TorrentZip files. It re-encodes names outside ASCII as code page 437, or as
+/// UTF-8 with a flag, where trrntzip and this module keep the bytes of the name.
+namespace bludzip.zip
+
+@derive(Eq)
+pub enum Error {
+    TooSmall { size: u64 },
+    NotZip,
+    MultiDisk,
+    BadDirectory,
+    LeadingData,
+    UnsupportedCount,
+    BadName,
+    Entry { name: Vec<u8>, fault: Fault },
+}
+
+@derive(Copy, Eq)
+pub enum Fault {
+    BadHeader,
+    UnsupportedMethod { method: u16 },
+    Encrypted,
+    Truncated,
+    BadData,
+    BadCrc,
+    Duplicate,
+    /// The compressed data reached 4 GiB, but the size was too small for a zip64 record. trrntzip
+    /// fails here too. RomVault makes room for the record.
+    PackedTooLarge,
+}
+
+impl std.Show for Fault {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .BadHeader => s.push("its local header does not match the central directory"),
+            .UnsupportedMethod { method } => s.push("compression method $method is not supported"),
+            .Encrypted => s.push("it is encrypted"),
+            .Truncated => s.push("its data ends too early"),
+            .BadData => s.push("its compressed data is corrupt"),
+            .BadCrc => s.push("CRC error"),
+            .Duplicate => s.push("the archive has more than one entry with this name"),
+            .PackedTooLarge => s.push("it is below 4 GiB, but not when compressed"),
+        }
+    }
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .TooSmall { size } => s.push("too small for a zip file ($size bytes)"),
+            .NotZip => s.push("not a zip file, or its end is missing"),
+            .MultiDisk => s.push("one part of a split zip file"),
+            .BadDirectory => s.push("the central directory is corrupt"),
+            .LeadingData => s.push("the archive does not start at the beginning of the file"),
+            .UnsupportedCount => s.push("trrntzip cannot read an archive with exactly 65,535 entries"),
+            .BadName => s.push("an entry name is empty, too long or has a NUL byte"),
+            .Entry { name, fault } => s.push("\"${std.text.from_utf8_lossy(name)}\": $fault"),
+        }
+    }
+}
+
+@derive(Copy)
+pub struct Options {
+    /// Rewrite an archive that is a valid TorrentZip file already.
+    pub force: bool = false
+    pub strip_directories: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    AlreadyTorrentZip,
+    Rewritten { entries: u64, bytes: u64 },
+}
+
+@derive(Copy)
+pub enum Event {
+    Started,
+    Dropped { name: [u8] },
+    Adding { name: [u8], old_name: [u8], size: u64 },
+    Added,
+}
+
+/// Replaces the zip file at `path` with its TorrentZip form, unless it has that form already. On a
+/// failure, the file at `path` stays as it was.
+pub fn convert(
+    path: str, options: Options, report: |Event| -> () from { report },
+) -> Outcome needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    // Like trrntzip, refuse a file that the user may not change.
+    let source = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move source)
+    let archive = Archive.read(source)?
+    if !options.force && archive.status(options.strip_directories) is .TorrentZip { return .AlreadyTorrentZip }
+    report(.Started)
+
+    let (pid, nonce) = std.sys.Fs.temp_seed("bludzip")
+    let folder = std.path.parent(path) ?? "."
+    let temp = std.path.join(folder, "bludzip-$pid-$nonce.tmp")
+    let mode = std.sys.Fs.stat_fd(source)?.mode.to_u32() & 0xfff
+    let target = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .ReadWriteCreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move target)
+    errdefer discard(temp)
+
+    let writer = Writer.new(target)
+    let bytes = 0u64
+    let previous: Vec<u8> = []
+    for step in archive.plan(options.strip_directories) {
+        let entry = archive.entries[step.entry]
+        if step.dropped {
+            report(.Dropped { name: entry.name })
+            // Like trrntzip, refuse an empty directory that is in the archive twice.
+            previous = entry.name.clone()
+            continue
+        }
+        let name = entry.name[step.name_from..]
+        if std.bytes.eq(name, previous) { fail Error.Entry { name: name.to_vec(), fault: .Duplicate } }
+        report(.Adding { name, old_name: entry.name, size: entry.size })
+        try { repack(archive, source, step.entry, name, mut writer)? } catch {
+            std.sys.IoError { kind, path: at } => fail std.sys.IoError { kind, path: at },
+            fault => fail Error.Entry { name: entry.name.clone(), fault },
+        }
+        report(.Added)
+        bytes += entry.size
+        previous = name.to_vec()
+    }
+    let _ = writer.finish()?
+    std.sys.Fs.sync(target, .Ordered)?
+    std.sys.Fs.rename(temp, path)?
+    .Rewritten { entries: writer.count, bytes }
+}
+
+priv fn repack(
+    archive: Archive, source: std.os.Fd, index: u64, name: [u8], mut writer: Writer,
+) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let reader = archive.open(source, index)?
+    let entry = archive.entries[index]
+    writer.start(name, entry.size)
+    let encoder = bludzip.deflate.Encoder.new()
+    let plain = Vec.with_capacity<u8>(CHUNK)
+    let packed: Vec<u8> = []
+    reader.fill(mut plain)?
+    while !plain.is_empty() {
+        encoder.write(plain, mut packed)
+        writer.write(packed)?
+        packed.clear()
+        reader.fill(mut plain)?
+    }
+    encoder.finish(mut packed)
+    writer.write(packed)?
+    writer.finish_entry(entry.crc, entry.size)?
+}
+
+priv fn discard(temp: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(temp) }

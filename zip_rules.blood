@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+// Copyright (C) 2005 - 2024 TorrentZip Team (StatMat, shindakun,
+// Ultrasubmarine, r3nh03k, goosecreature, gordonj, 0-wiz-0, A.Miller)
+namespace bludzip.zip
+
+@derive(Copy, Eq, Show)
+pub enum Status {
+    TorrentZip,
+    NoSeal,
+    Changed,
+    WrongOrder,
+    NeedlessDirectories,
+}
+
+@derive(Copy)
+pub struct Step {
+    pub entry: u64
+    /// The new name is the old name from this byte on.
+    pub name_from: u64
+    pub dropped: bool
+}
+
+/// Gives the same answer as trrntzip, which does not look at the local headers or at the data.
+/// With `strip_directories`, a name with a directory in it also makes the archive invalid.
+pub fn Archive.status(archive: Archive, strip_directories: bool = false) -> Status {
+    match archive.seal {
+        .Missing => return .NoSeal,
+        .Broken => return .Changed,
+        .Intact => {},
+    }
+    let entries = archive.entries
+    for i in 1..entries.len() {
+        if !(compare(entries[i - 1].name, entries[i].name) is .Less) { return .WrongOrder }
+    }
+    let needless = if strip_directories {
+        entries.any { e => e.name.contains('/') }
+    } else {
+        find_implied(entries).contains(true)
+    }
+    if needless { .NeedlessDirectories } else { .TorrentZip }
+}
+
+/// The entries in the order of the new archive.
+pub fn Archive.plan(archive: Archive, strip_directories: bool = false) -> Vec<Step> {
+    let entries = archive.entries
+    let implied = find_implied(entries)
+    let steps: Vec<Step> = []
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if strip_directories {
+            let slash = std.bytes.rfind_byte(name, '/')
+            let name_from = if slash is .Some(at) { at + 1 } else { 0 }
+            if name_from == name.len() {
+                steps.push(Step { entry: i, name_from: 0, dropped: true })
+            } else {
+                steps.push(Step { entry: i, name_from, dropped: false })
+            }
+        } else {
+            steps.push(Step { entry: i, name_from: 0, dropped: implied[i] })
+        }
+    }
+    steps.sort_by { a, b =>
+        let left = entries[a.entry].name
+        let right = entries[b.entry].name
+        match compare(left[a.name_from..], right[b.name_from..]) {
+            .Equal => compare(left, right),
+            other => other,
+        }
+    }
+    steps
+}
+
+priv fn find_implied(entries: [Entry]) -> Vec<bool> {
+    let byte_order = [i for i in 0..entries.len()]
+    byte_order.sort_by { a, b => std.bytes.cmp(entries[a].name, entries[b].name) }
+    let implied = Vec.filled(entries.len(), false)
+    for i in 1..byte_order.len() {
+        let entry = byte_order[i - 1]
+        implied[entry] = is_implied_by_next(entries[entry].name, entries[byte_order[i]].name)
+    }
+    implied
+}
+
+priv fn is_implied_by_next(name: [u8], next_in_byte_order: [u8]) -> bool {
+    name[name.len() - 1] == '/' && std.bytes.starts_with(next_in_byte_order, name)
+}
+
+/// The canonical order: without case for ASCII letters, and by byte value when that gives a tie.
+priv fn compare(a: [u8], b: [u8]) -> std.Ordering {
+    let common = std.num.min(a.len(), b.len())
+    for i in 0..common {
+        let x = lower(a[i])
+        let y = lower(b[i])
+        if x != y { return x.cmp(y) }
+    }
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    std.bytes.cmp(a, b)
+}
+
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
