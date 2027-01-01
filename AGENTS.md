@@ -6,6 +6,8 @@ A TorrentZip tool in Blood. The goal is output that is byte-identical to [trrntz
 - `package.blood` pins Blood 0.0.29, and `./blood` reads the pin from there. To change it, also change `BLOOD_VERSION` and `INSTALLER_SHA256` in `.github/workflows/ci.yml`.
 - Start each source file with the two licence lines of `main.blood`. A file that ports code from trrntzip also keeps the copyright line of the TorrentZip Team, and a file that ports code from zlib or minizip keeps the notice of that file.
 - `./blood guide` explains the language, and `./blood guide std` lists the standard library.
+- `main.blood` reads the options, `batch.blood` lists the files and shares them among the workers, `zip*.blood` converts one file, `owner.blood` keeps its owner, and `deflate*.blood` compresses.
+- When you change an option or a message, also change the help text in `main.blood` and the section "Use it" in `README.md`.
 
 Run these checks before each commit:
 
@@ -14,5 +16,11 @@ shellcheck blood
 ./blood check
 ./blood lint
 ./blood test
-./blood build -o bludzip && ./bludzip
+./blood build -o bludzip && ./bludzip -v
+```
+
+After a change to `zip*.blood` or `deflate*.blood`, also compare with a trrntzip program that you built. The test converts 3,200 random archives with both programs and compares the files:
+
+```sh
+BLUDZIP_TRRNTZIP=/path/to/trrntzip ./blood test zip_reference_tests.blood
 ```

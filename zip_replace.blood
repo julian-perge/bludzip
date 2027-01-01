@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+namespace bludzip.zip
+
+/// A file that this program has open, as it was at one moment.
+pub struct Seen {
+    priv stat: std.sys.Stat
+    /// Whether the file system gives one file number to the open file and to its path. A network or
+    /// merged file system can give two. Then only the size and the times tell files apart.
+    priv numbered: bool
+}
+
+pub fn Seen.at(path: str, stat: std.sys.Stat) -> Seen needs { std.sys.Fs } fails { std.sys.IoError } {
+    Seen { stat, numbered: std.sys.Fs.stat(path)?.file_id() == stat.file_id() }
+}
+
+/// Whether `path` names the open file `fd`, and that file did not change since. This compares the
+/// two file numbers of now, because a file system can replace the numbers that it gave before.
+priv fn Seen.is_still_at(s: Seen, path: str, fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let open = std.sys.Fs.stat_fd(fd)?
+    let named = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        e => fail e,
+    }
+    same_size_and_times(open, s.stat) && same_size_and_times(named, open) && (!s.numbered || named.file_id() == open.file_id())
+}
+
+priv fn same_size_and_times(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.len == b.len && a.modified == b.modified && a.changed == b.changed
+}
+
+/// Puts the complete file `temp`, open as `target`, in the place of the file at `path`, open as
+/// `source`. When another program changed or replaced that file since `old`, its version stays.
+///
+/// The two files trade places in one step, and the old one is checked again before it is deleted.
+/// A tiny window remains. Where the file system cannot exchange two files, a change between the
+/// last check and the rename is lost. So is, everywhere, what a program writes after the last
+/// check into a file that it opened before.
+///
+/// `temp_is_ours` says whether `temp` may be deleted after a failure.
+pub fn put_in_place(
+    old: Seen, source: std.os.Fd, target: std.os.Fd, temp: str, path: str, mut temp_is_ours: bool,
+) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !old.is_still_at(path, source)? { fail Error.Changed }
+    if !(try std.sys.Fs.exchange(temp, path)).is_ok() {
+        if !old.is_still_at(path, source)? { fail Error.Changed }
+        std.sys.Fs.rename(temp, path)?
+        return
+    }
+    temp_is_ours = false
+    // Some file systems ignore the request to exchange, and rename.
+    if !std.sys.Fs.exists(temp)? { return }
+    // The exchange itself sets the change time.
+    let stat = old.stat
+    stat.changed = std.sys.Fs.stat_fd(source)?.changed
+    let moved = Seen { stat, numbered: old.numbered }
+    if moved.is_still_at(temp, source)? {
+        std.sys.Fs.remove(temp)?
+        return
+    }
+
+    let is_back = (try std.sys.Fs.exchange(temp, path)).is_ok()
+    let new = Seen { stat: std.sys.Fs.stat_fd(target)?, numbered: old.numbered }
+    if is_back && new.is_still_at(temp, target)? {
+        temp_is_ours = true
+        fail Error.Changed
+    }
+    let kept = "$temp.newest.zip"
+    std.sys.Fs.rename(temp, kept)?
+    fail Error.ChangedAgain { kept }
+}

@@ -308,6 +308,36 @@ test "refuses data that the directory does not list" {
     assert_refused(behind_zip64, "the central directory is corrupt")?
 }
 
+test "accepts NUL bytes after the end record, but nothing else there" {
+    for wide_end in [false, true] {
+        let plain = archive_of(mixed(), wide_end)
+        let want = converted(plain)?
+        for padding in [1u64, 9_000, 60_000] {
+            let padded = plain.clone()
+            padded.push_bytes(Vec.filled(padding, 0u8))
+            assert converted(padded)?.bytes == want.bytes
+            for at in [plain.len(), padded.len() - 1] {
+                let dirty = padded.clone()
+                dirty[at] = 1
+                assert_refused(dirty, UNLISTED)?
+            }
+        }
+        let padded_result = want.bytes.clone()
+        padded_result.push(0)
+        assert converted(padded_result)?.bytes == want.bytes
+    }
+}
+
+test "accepts the marker of a split archive with one part, but nothing else there" {
+    let plain = archive_of([deflated("f", sample(300))])
+    let want = converted(plain)?
+    assert converted(append_with_shifted_offsets(b"PK\x07\x08", plain))?.bytes == want.bytes
+    let fronts: [[u8]; 5] = [b"PK\x07\x09", b"PK\x07\x08\x00", b"PK\x07\x08PK\x07\x08", b"PK00", b"PK"]
+    for front in fronts {
+        assert_refused(append_with_shifted_offsets(front, plain), UNLISTED)?
+    }
+}
+
 test "accepts every form of a data descriptor, if it is right" {
     let data = sample(300)
     let packed = std.compress.deflate.deflate(data)

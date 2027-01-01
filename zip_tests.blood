@@ -10,7 +10,7 @@ priv struct Run {
 }
 
 priv fn converted(input: [u8], options: Options = Options {}) -> Run fails { std.sys.IoError } {
-    provide { std.sys.MemFs } {
+    provide { bludzip.Owners.InMemory, std.sys.MemFs } {
         std.sys.Fs.write("in.zip", input.to_vec())?
         let log = ""
         let error = ""
@@ -21,7 +21,7 @@ priv fn converted(input: [u8], options: Options = Options {}) -> Run fails { std
                     .Dropped { name } => log.push("-${std.text.from_utf8_lossy(name)} "),
                     .Adding { name, .. } => log.push("+${std.text.from_utf8_lossy(name)} "),
                 }
-            })?)
+            }, || false)?)
         } catch {
             std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
             e => { error = describe(e); .None },
@@ -61,7 +61,7 @@ test "writes the bytes of trrntzip" {
 }
 
 test "keeps the permissions of the file" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, bludzip.OwnerCalls, bludzip.Owners.Live } {
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("in.zip")?
@@ -72,7 +72,7 @@ test "keeps the permissions of the file" {
             let file = std.sys.Fs.open(path, .ReadWrite)?
             defer std.sys.Fs.close_quiet(move file)
             std.sys.set_file_mode(file, mode)?
-            let _ = convert(path, .{}, { _ => })?
+            let _ = convert(path, .{}, { _ => }, || false)?
             assert std.sys.Fs.read(path)? == fixture("small.tzip")?
             assert std.sys.Fs.stat(path)?.mode.to_u32() & 0xfff == mode
         }
@@ -81,7 +81,7 @@ test "keeps the permissions of the file" {
 
 priv fn io_error_of(path: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
     try {
-        let _ = convert(path, .{}, { _ => })?
+        provide { bludzip.Owners.InMemory } { let _ = convert(path, .{}, { _ => }, || false)? }
         .None
     } catch {
         std.sys.IoError { kind, path: at } => .Some("${std.sys.IoError { kind, path: at }}"),
@@ -120,6 +120,32 @@ test "names the file when the disk is full, and leaves it alone" {
             assert std.sys.Fs.read("in.zip")? == input
             assert std.sys.Fs.list(".")?.len() == 1
         }
+    }
+}
+
+test "can stop at every chunk, and then leaves the file as it was" {
+    let data = sample(3 * CHUNK)
+    let input = archive_of([deflated("a", data.clone()), deflated("b", data.clone())])
+    let want = converted(input)?
+    provide { bludzip.Owners.InMemory, std.sys.MemFs } {
+        let stops = 0u64
+        loop {
+            std.sys.Fs.write("in.zip", input)?
+            let asked = 0u64
+            let stopped = try {
+                let _ = convert("in.zip", .{}, { _ => }, || { asked += 1; asked > stops })?
+                false
+            } catch {
+                Error.Stopped => true,
+                e => fail e,
+            }
+            assert std.sys.Fs.list(".")?.len() == 1
+            if !stopped { break }
+            assert std.sys.Fs.read("in.zip")? == input
+            stops += 1
+        }
+        assert std.sys.Fs.read("in.zip")? == want.bytes
+        assert stops == 7
     }
 }
 

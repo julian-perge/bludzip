@@ -35,6 +35,7 @@ priv const END_LEN: u64 = 22
 priv const END64_LEN: u64 = 56
 priv const LOCATOR64_LEN: u64 = 20
 priv const TAIL_LEN: u64 = 0xffff
+priv const SPLIT_MARKER: [u8; 4] = b"PK\x07\x08"
 priv const NAME_LIMIT: u64 = 1024
 /// A signature, a CRC32 and two sizes of 8 bytes.
 priv const DESCRIPTOR_LIMIT: u64 = 24
@@ -60,6 +61,8 @@ pub struct Entry {
 pub struct Archive {
     pub entries: Vec<Entry>
     pub seal: Seal
+    /// 4 after the marker of a split archive that has one part only, such as `zip -s` writes, or 0.
+    priv entries_at: u64
     priv directory_at: u64
     priv file_size: u64
 }
@@ -75,7 +78,8 @@ priv struct End {
 pub fn Archive.read(file: std.os.Fd) -> Archive needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let file_size = std.sys.Fs.size(file)?
     if file_size < END_LEN { fail Error.TooSmall { size: file_size } }
-    if std.sys.Fs.read_exact_at(file, 0, 2)? != b"PK" { fail Error.NotZip }
+    let head = std.sys.Fs.read_exact_at(file, 0, SPLIT_MARKER.len())?
+    if !std.bytes.starts_with(head, b"PK") { fail Error.NotZip }
 
     let tail_len = std.num.min(file_size, TAIL_LEN)
     let tail = std.sys.Fs.read_exact_at(file, file_size - tail_len, tail_len)?
@@ -85,7 +89,7 @@ pub fn Archive.read(file: std.os.Fd) -> Archive needs { std.sys.Fs } fails { Err
     if start != end.offset { fail Error.LeadingData }
     Archive {
         entries: read_directory(file, start, end)?, seal: read_seal(file, start, end.at, tail)?,
-        directory_at: start, file_size,
+        entries_at: if std.bytes.eq(head, SPLIT_MARKER) { SPLIT_MARKER.len() } else { 0 }, directory_at: start, file_size,
     }
 }
 
@@ -95,7 +99,8 @@ priv fn find_end(file: std.os.Fd, file_size: u64, tail: [u8]) -> End needs { std
     if after < END_LEN { fail Error.NotZip }
     let comment_len = std.bytes.load_u16_le(tail, at + 20).to_u64()
     if after - END_LEN < comment_len { fail Error.NotZip }
-    if after - END_LEN > comment_len { fail Error.UnlistedData }
+    // bsdtar fills its last block with NUL bytes when it writes to a pipe.
+    if tail[at + END_LEN + comment_len..].any({ b => b != 0 }) { fail Error.UnlistedData }
     if find_end64(file, file_size, tail)? is .Some(end) {
         if end.at + END64_LEN + LOCATOR64_LEN != file_size - after { fail Error.BadDirectory }
         return end
@@ -334,7 +339,7 @@ pub fn EntryReader.end(r: EntryReader, entry: Entry) -> u64 needs { std.sys.Fs }
 pub fn Archive.check_filled(archive: Archive, ends: [u64]) fails { Error } {
     let by_position = [i for i in 0..archive.entries.len()]
     by_position.sort_by { a, b => archive.entries[a].header.cmp(archive.entries[b].header) }
-    let filled = 0u64
+    let filled = archive.entries_at
     for i in by_position {
         if archive.entries[i].header > filled { fail Error.UnlistedData }
         filled = std.num.max(filled, ends[i])

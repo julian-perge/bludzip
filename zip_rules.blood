@@ -87,7 +87,7 @@ priv fn is_implied_by_next(name: [u8], next_in_byte_order: [u8]) -> bool {
 }
 
 /// The canonical order: without case for ASCII letters, and by byte value when that gives a tie.
-priv fn compare(a: [u8], b: [u8]) -> std.Ordering {
+pub fn compare(a: [u8], b: [u8]) -> std.Ordering {
     let common = std.num.min(a.len(), b.len())
     for i in 0..common {
         let x = lower(a[i])
