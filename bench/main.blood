@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+namespace bludzip.bench
+
+@derive(std.Json)
+priv struct Manifest { rivals: Rivals, workloads: Vec<Workload> }
+
+@derive(cli.Command)
+priv struct Options {
+    @cli.Command(value_name: "ID,ID", help: "Run these workloads (default: all that are not opt-in)")
+    only: Option<str>
+    @cli.Command(value_name: "N", help: "Timed runs of each program (default: as in the manifest). Fewer than 6 name no winner")
+    runs: Option<u64>
+    @cli.Command(value_name: "FILE", help: "Write the JSON report here (default: reports/ in the cache)")
+    out: Option<str>
+    @cli.Command(value_name: "FILE", help: "Compare with this saved report")
+    compare: Option<str>
+    @cli.Command(value_name: "LOAD", default: "8", help: "A run above this load average is inconclusive")
+    max_load: f64
+    @cli.Command(value_name: "MINUTES", default: "15", help: "Wait this long for the load to drop before a workload")
+    wait: u64
+    @cli.Command(value_name: "PATH", help: "Test the program at this absolute path instead of a new build of bludzip")
+    bludzip: Option<str>
+    @cli.Command(help: "List the workloads and stop")
+    list: bool
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let words = std.os.args()
+        try {
+            if words.len() == 3 && words[0] == "stage" {
+                stage(words[1], words[2])?
+            } else if words.len() == 3 && words[0] == "verify" {
+                verify(words[1], words[2])?
+            } else {
+                run(try { cli.parse_versioned<Options>("bench", "1", words)? } catch { usage => return cli.report(move usage) })?
+            }
+            0
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("bench: $path: $kind")
+                1
+            },
+            stop => {
+                std.sys.Stdio.eprintln("bench: $stop")
+                1
+            },
+        }
+    }
+}
+
+priv fn stage(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let source = std.sys.Fs.open(from, .Read)?
+    defer std.sys.Fs.close_quiet(move source)
+    let target = std.sys.Fs.open(to, .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move target)
+    let bytes = std.bytes.Bytes.with_capacity(CHUNK)
+    let at: u64 = 0
+    while std.sys.Fs.read_at(source, at, CHUNK, mut bytes)? > 0 {
+        at += std.sys.Fs.write_at(target, at, bytes)?
+        bytes.clear()
+    }
+    // Otherwise the system writes the copy to the disk while the program runs.
+    std.sys.Fs.sync(target, .Stable)?
+}
+
+priv fn verify(sha256: str, path: str) needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let got = sha256_of(path)?
+    if got != sha256 { fail Stop { why: "$path has the SHA-256 $got, not $sha256" } }
+    std.sys.Fs.remove(path)?
+}
+
+priv fn sha256_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let hash = std.crypto.Sha256.new()
+    let bytes = std.bytes.Bytes.with_capacity(CHUNK)
+    let at: u64 = 0
+    loop {
+        let count = std.sys.Fs.read_at(file, at, CHUNK, mut bytes)?
+        if count == 0 { return std.enc.hex_32(hash.finish()) }
+        hash.update(bytes)
+        bytes.clear()
+        at += count
+    }
+}
+
+priv fn chosen(manifest: Manifest, only: Option<str>) -> Vec<Workload> fails { Stop } {
+    let .Some(list) = only else { return [w.clone() for w in manifest.workloads if !w.opt_in] }
+    let found: Vec<Workload> = []
+    for id in list.split(",") {
+        let before = found.len()
+        for w in manifest.workloads { if w.id == id { found.push(w.clone()) } }
+        if found.len() == before { fail Stop { why: "the manifest has no workload \"$id\"" } }
+    }
+    found
+}
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: at } => fail std.sys.IoError { kind, path: at },
+        _ => fail Stop { why: "$path is not a text file" },
+    }
+}
+
+pub fn read_json<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    let text = read_text(path)?
+    try { std.json.decode<T>(text)? } catch { bad => fail Stop { why: "$path: $bad" } }
+}
+
+priv fn run(
+    options: Options,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let repo = output_of(".", ["git", "rev-parse", "--show-toplevel"])?.trim().clone()
+    let manifest = read_json<Manifest>("$repo/bench/manifest.json")?
+    if options.list {
+        for w in manifest.workloads {
+            let size = fixed(mebibytes(w.files * w.file_bytes), 1)
+            std.sys.Stdio.write_out("${w.id}: ${w.files} files, $size MiB${if w.opt_in { ", opt-in" } else { "" }}\n")?
+        }
+        return
+    }
+    let saved: Option<Report> = match options.compare {
+        .Some(path) => .Some(read_json<Report>(path)?),
+        .None => .None,
+    }
+    let cpu = cpu_name()?
+    if saved is .Some(s) && s.cpu != cpu { fail Stop { why: "the saved report is from another CPU, ${s.cpu}" } }
+    let workloads = chosen(manifest, options.only)?
+
+    let cache = std.sys.Env.var_non_empty("BLUDZIP_BENCH_CACHE") ?? "${std.sys.cache_dir() ?? "$repo/../.cache"}/bludzip-bench"
+    for folder in ["bin", "corpus", "reports"] { std.sys.Fs.make_dir_all("$cache/$folder")? }
+
+    std.sys.Stdio.eprintln("Building the programs in $cache")
+    let toolchain = build_toolchain(repo, cache)?
+    let _ = output_of(repo, ["$repo/blood", "build", "bludzip.bench.main", "-o", "$cache/bin/bench"])?
+    let programs: Vec<Program> = [match options.bludzip {
+        .Some(path) => Program { name: "bludzip", path: path.clone(), source: "the program of --bludzip", flags: "unknown" },
+        .None => build_bludzip(repo, cache)?,
+    }]
+    for program in build_rivals(manifest.rivals, cache)? { programs.push(program.clone()) }
+
+    let report = Report {
+        created: std.time.format_rfc3339(std.sys.Clock.wall()), cpu, toolchain, programs, max_load: options.max_load, workloads: [],
+    }
+    let limits = Limits { runs: options.runs, max_load: options.max_load, wait_minutes: options.wait }
+    for w in workloads { report.workloads.push(measure(w, report.programs, cache, limits, saved)?) }
+    let out = options.out ?? "$cache/reports/${report.created.replace(":", "")}.json"
+    std.sys.write_text(out, std.json.encode_pretty(report).replace(cache, "CACHE"))?
+    std.sys.Stdio.write_out("${report.table()}\nReport: $out\n")?
+}

@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+namespace bludzip.bench
+
+priv fn encode(mut b: std.perf.Bencher, kind: Kind) -> u64 {
+    let input = content(kind, 1, 1 << 20)
+    b.set_bytes_per_iter(input.len())
+    let encoder = bludzip.deflate.Encoder.new()
+    let out: Vec<u8> = []
+    let total: u64 = 0
+    while b.step() {
+        out.clear()
+        encoder.write(input, mut out)
+        encoder.finish(mut out)
+        total = total.wrapping_add(out.len())
+    }
+    total
+}
+
+pub fn bench_encode_text(mut b: std.perf.Bencher) -> u64 { encode(mut b, .Text) }
+pub fn bench_encode_random(mut b: std.perf.Bencher) -> u64 { encode(mut b, .Random) }
+pub fn bench_encode_zeros(mut b: std.perf.Bencher) -> u64 { encode(mut b, .Zeros) }
+pub fn bench_encode_four_letters(mut b: std.perf.Bencher) -> u64 { encode(mut b, .FourLetters) }
+pub fn bench_encode_tables(mut b: std.perf.Bencher) -> u64 { encode(mut b, .Tables) }
+pub fn bench_encode_disc(mut b: std.perf.Bencher) -> u64 { encode(mut b, .Disc) }

@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+namespace bludzip.bench
+
+pub struct Stop { pub why: str }
+
+impl std.Show for Stop {
+    fn show(x: Self, mut s: str) { s.push(x.why) }
+}
+
+@derive(std.Json)
+pub struct Source { pub url: str, pub commit: str }
+
+@derive(std.Json)
+pub struct Rivals { pub trrntzip: Source, pub zlib: Source }
+
+@derive(std.Json)
+pub struct Program {
+    pub name: str
+    pub path: str
+    pub arguments: Vec<str> = []
+    pub source: str
+    pub flags: str
+}
+
+@derive(std.Json)
+pub struct Toolchain { pub blood: str, pub c_compiler: str, pub cmake: str, pub bbench: str, pub cpu_target: str }
+
+pub fn output_of(folder: str, argv: [str]) -> str needs { std.sys.Process } fails { Stop, std.sys.IoError } {
+    let command = std.sys.command(argv[0])
+    for argument in argv[1..] { std.sys.arg(mut command, argument) }
+    std.sys.in_dir(mut command, folder)
+    let output = std.sys.Process.run_status(command)?
+    let line = std.text.join(argv.to_vec(), " ")
+    match output.status {
+        .Code { code: 0 } => output.stdout,
+        .Code { code } => fail Stop { why: "`$line` exited with $code\n${output.stdout}${output.stderr}" },
+        .Signal { number } => fail Stop { why: "`$line` was stopped by signal $number" },
+        .Unknown => fail Stop { why: "`$line` ended in an unknown way" },
+    }
+}
+
+priv fn first_line(text: str) -> str { text.lines()[0].trim().clone() }
+
+pub fn build_toolchain(repo: str, cache: str) -> Toolchain needs { std.sys.Env, std.sys.Process } fails { Stop, std.sys.IoError } {
+    let blood = "$repo/blood"
+    let bbench = "$cache/bin/bbench"
+    let _ = output_of("$repo/bench/bbench", [blood.clone(), "build", "--db", "$cache/bbench-store", "-o", bbench.clone()])?
+    Toolchain {
+        blood: first_line(output_of(repo, [blood, "--version"])?),
+        c_compiler: first_line(output_of(repo, ["cc", "--version"])?),
+        cmake: first_line(output_of(repo, ["cmake", "--version"])?),
+        bbench: first_line(output_of(repo, [bbench, "--version"])?),
+        cpu_target: cpu_target(),
+    }
+}
+
+/// Blood reads the same variable and has the same defaults.
+priv fn cpu_target() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("BLOOD_CPU") ?? (if std.os.macos() { "apple-m1" } else { "x86-64-v3" })
+}
+
+priv fn c_flags() -> str needs { std.sys.Env } {
+    let cpu = cpu_target()
+    if cpu == "generic" { "" } else if std.os.macos() { "-mcpu=$cpu" } else { "-march=$cpu" }
+}
+
+pub fn build_bludzip(repo: str, cache: str) -> Program needs { std.sys.Process } fails { Stop, std.sys.IoError } {
+    let _ = output_of(repo, ["$repo/blood", "build", "-o", "$cache/bin/bludzip"])?
+    let commit = output_of(repo, ["git", "describe", "--always", "--dirty", "--abbrev=40", "--exclude", "*"])?
+    Program { name: "bludzip", path: "../bin/bludzip", source: "bludzip ${commit.trim()}", flags: "release build" }
+}
+
+pub fn build_rivals(
+    rivals: Rivals, cache: str,
+) -> Vec<Program> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Stop, std.sys.IoError } {
+    check_out(rivals.zlib, "$cache/src/zlib")?
+    check_out(rivals.trrntzip, "$cache/src/trrntzip")?
+    cmake(cache, CmakeBuild {
+        source: "zlib", folder: "zlib", target: "install",
+        options: [
+            "-DZLIB_BUILD_SHARED=OFF", "-DZLIB_BUILD_TESTING=OFF",
+            "-DCMAKE_INSTALL_LIBDIR=lib", "-DCMAKE_INSTALL_PREFIX=$cache/zlib",
+        ],
+    })?
+    let zlibs: Vec<Zlib> = [Zlib { name: "zlib", headers: "$cache/zlib/include", library: "$cache/zlib/lib/libz.a" }]
+    if std.os.macos() {
+        let sdk = output_of(cache, ["xcrun", "--show-sdk-path"])?
+        zlibs.push(Zlib { name: "Apple zlib", headers: "${sdk.trim()}/usr/include", library: "${sdk.trim()}/usr/lib/libz.tbd" })
+    }
+    [build_trrntzip(rivals.trrntzip.commit, cache, zlib)? for zlib in zlibs]
+}
+
+priv struct Zlib { name: str, headers: str, library: str }
+
+priv fn build_trrntzip(
+    commit: str, cache: str, zlib: Zlib,
+) -> Program needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Stop, std.sys.IoError } {
+    let folder = "trrntzip-${zlib.name.replace(" ", "-")}"
+    cmake(cache, CmakeBuild {
+        source: "trrntzip", folder: folder.clone(), target: "trrntzip",
+        options: ["-DRUN_REGRESS=OFF", "-DZLIB_INCLUDE_DIR=${zlib.headers}", "-DZLIB_LIBRARY=${zlib.library}"],
+    })?
+    Program {
+        name: "trrntzip, ${zlib.name} ${zlib_version("${zlib.headers}/zlib.h")?}",
+        path: "../build/$folder/src/trrntzip",
+        // No questions and no log files.
+        arguments: ["-q", "-g", "-l", "-e"],
+        source: "trrntzip $commit",
+        flags: "-O3 -DNDEBUG ${c_flags()}",
+    }
+}
+
+priv fn zlib_version(header: str) -> str needs { std.sys.Fs } fails { Stop, std.sys.IoError } {
+    for line in read_text(header)?.lines() {
+        if line.starts_with("#define ZLIB_VERSION ") { return line.split("\"")[1].clone() }
+    }
+    fail Stop { why: "$header has no ZLIB_VERSION" }
+}
+
+priv fn check_out(source: Source, folder: str) needs { std.sys.Fs, std.sys.Process } fails { Stop, std.sys.IoError } {
+    if std.sys.Fs.exists("$folder/.git")? {
+        if output_of(folder, ["git", "rev-parse", "HEAD"])?.trim() == source.commit { return }
+        std.sys.Fs.remove_tree(folder)?
+    }
+    std.sys.Fs.make_dir_all(folder)?
+    let _ = output_of(folder, ["git", "init", "-q"])?
+    let _ = output_of(folder, ["git", "fetch", "-q", "--depth", "1", source.url.clone(), source.commit.clone()])?
+    let _ = output_of(folder, ["git", "checkout", "-q", "FETCH_HEAD"])?
+}
+
+priv struct CmakeBuild { source: str, folder: str, target: str, options: Vec<str> }
+
+priv fn cmake(cache: str, b: CmakeBuild) needs { std.sys.Env, std.sys.Process } fails { Stop, std.sys.IoError } {
+    let folder = "$cache/build/${b.folder}"
+    let configure: Vec<str> = [
+        "cmake", "-S", "$cache/src/${b.source}", "-B", folder.clone(),
+        "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=cc", "-DCMAKE_C_FLAGS=${c_flags()}",
+    ]
+    for option in b.options { configure.push(option.clone()) }
+    let _ = output_of(cache, configure)?
+    let _ = output_of(cache, ["cmake", "--build", folder, "--target", b.target.clone()])?
+}

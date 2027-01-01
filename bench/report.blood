@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+namespace bludzip.bench
+
+@derive(std.Json)
+pub struct Report {
+    pub schema: u64 = 1
+    pub created: str
+    pub cpu: str
+    pub toolchain: Toolchain
+    pub programs: Vec<Program>
+    pub max_load: f64
+    pub workloads: Vec<Measured>
+}
+
+@derive(std.Json)
+pub struct Measured {
+    pub id: str
+    pub files: u64
+    pub data_bytes: u64
+    pub input_bytes: u64
+    pub input_sha256: str
+    pub output_bytes: u64
+    pub output_sha256: str
+    pub peak_load: f64
+    pub busy: bool
+    pub rows: Vec<Row>
+    pub bbench: std.json.Value
+}
+
+@derive(std.Json)
+pub struct Row {
+    pub program: str
+    pub runs: u64
+    pub median_s: f64
+    pub min_s: f64
+    pub max_s: f64
+    pub cpu_share: f64
+    pub peak_memory_bytes: u64
+    pub verdict: str
+}
+
+@derive(std.Json)
+pub struct Timing {
+    priv host: TimingHost
+    priv results: Vec<TimingResult>
+    priv comparison: Option<Comparison>
+}
+
+@derive(Copy, std.Json)
+priv struct TimingHost { loadavg_peak_1m: f64 }
+
+@derive(std.Json)
+priv struct TimingResult {
+    name: str
+    stats: TimingStats
+    resources: TimingResources
+    speedup: Option<std.perf.stats.PerfVerdict>
+}
+
+@derive(Copy, std.Json)
+priv struct TimingStats { runs: u64, median_s: f64, min_s: f64, max_s: f64 }
+
+@derive(Copy, std.Json)
+priv struct TimingResources { peak_rss_max_bytes: u64, user_median_ms: f64, sys_median_ms: f64 }
+
+@derive(std.Json)
+priv struct Comparison { rows: Vec<ComparisonRow> }
+
+@derive(std.Json)
+priv struct ComparisonRow { name: str, baseline_median_s: f64, current_median_s: f64, significant: bool, verdict: str }
+
+priv const BUSY: str = "inconclusive, the computer was busy"
+
+pub fn Timing.peak_load(t: Timing) -> f64 { t.host.loadavg_peak_1m }
+
+pub fn Timing.rows(t: Timing, busy: bool) -> Vec<Row> {
+    [Row {
+        program: r.name.clone(),
+        runs: r.stats.runs,
+        median_s: r.stats.median_s,
+        min_s: r.stats.min_s,
+        max_s: r.stats.max_s,
+        cpu_share: (r.resources.user_median_ms + r.resources.sys_median_ms) / 1_000.0 / r.stats.median_s,
+        peak_memory_bytes: r.resources.peak_rss_max_bytes,
+        verdict: if r.speedup is .Some(v) { verdict(v, busy) } else { "" },
+    } for r in t.results]
+}
+
+/// bbench divides the time of bludzip by the time of the other program.
+priv fn verdict(v: std.perf.stats.PerfVerdict, busy: bool) -> str {
+    if busy { return BUSY }
+    match v {
+        .Slower { ratio, ci_lo, ci_hi } => "bludzip is faster, ${speed(ratio, ci_lo, ci_hi)}",
+        .Faster { ratio, ci_lo, ci_hi } => "bludzip is slower, ${speed(ratio, ci_lo, ci_hi)}",
+        .Inconclusive { ratio, ci_lo, ci_hi, reason } => "no winner, ${because(reason)}, ${speed(ratio, ci_lo, ci_hi)}",
+    }
+}
+
+priv fn because(reason: std.perf.stats.InconclusiveReason) -> str {
+    match reason {
+        .InsufficientSamples => "too few runs",
+        .InvalidSamples => "a run took no time",
+        .OverlappingCi => "the same within the noise",
+        .BelowThreshold => "the difference is below 2%",
+        .Noisy => "too much noise",
+        .Bimodal => "the times fall into two groups",
+    }
+}
+
+priv fn speed(ratio: f64, low: f64, high: f64) -> str {
+    "${fixed(1.0 / ratio, 2)}x the speed (95% CI ${fixed(1.0 / high, 2)} to ${fixed(1.0 / low, 2)})"
+}
+
+pub fn fixed(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed(x, decimals) }
+
+pub fn mebibytes(bytes: u64) -> f64 { bytes.to_f64() / 1_048_576.0 }
+
+pub fn Report.table(r: Report) -> str {
+    let out = "| Workload | Program | Median | Range | Runs | CPU | Peak memory | Verdict |\n|---|---|---|---|---|---|---|---|\n"
+    for w in r.workloads {
+        for row in w.rows {
+            out.push("| ${w.id} | ${row.program} | ${fixed(row.median_s, 3)} s | ${fixed(row.min_s, 3)} to ${fixed(row.max_s, 3)} s ")
+            out.push("| ${row.runs} | ${fixed(100.0 * row.cpu_share, 0)}% | ${fixed(mebibytes(row.peak_memory_bytes), 1)} MiB | ${row.verdict} |\n")
+        }
+    }
+    out
+}
+
+pub fn Timing.changes(t: Timing, busy: bool) -> Vec<str> {
+    let .Some(c) = t.comparison else { return [] }
+    let rival_changed = c.rows.any { r => r.name != "bludzip" && r.significant }
+    let lines: Vec<str> = [
+        "${r.name}: ${fixed(r.baseline_median_s, 3)} s before, ${fixed(r.current_median_s, 3)} s now, ${if busy { BUSY } else { r.verdict }}"
+        for r in c.rows
+    ]
+    if rival_changed && !busy { lines.push("inconclusive, because trrntzip changed too, so the computer was not the same") }
+    lines
+}
