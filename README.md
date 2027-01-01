@@ -91,7 +91,7 @@ With `-r`, bludzip removes each `.7z` file after these steps:
 2. It unpacks every entry, and compares its name, size and CRC32 with the header of the `.7z` file. It also compares every byte outside the compressed data with the one that it would write. It does all this also when the zip file was there before.
 3. It checks that no other program changed the `.7z` file in the meantime.
 
-When a step fails, the `.7z` file stays. bludzip does not compress the data again for this check. So in a zip file that was there before, a damaged byte can pass when the data still unpacks correctly. `bludzip -f game.zip` then restores the right bytes. `-r` refuses symbolic links, and archives with bytes that belong to no file. It never removes a `.zip` file. The zip file does not have the times and attributes that a `.7z` file stores, so keep the `.7z` file when you need them.
+When a step fails, the `.7z` file stays. bludzip does not compress the data again for this check. So in a zip file that was there before, a damaged byte can pass when the data still unpacks correctly. `bludzip -f game.zip` then restores the right bytes. `-r` refuses symbolic links, and archives with bytes that belong to no file. It accepts the signature that the old program torrent7z puts at the end of an archive. It never removes a `.zip` file. The zip file does not have the times and attributes that a `.7z` file stores, so keep the `.7z` file when you need them.
 
 bludzip reads data that is stored or compressed with LZMA or LZMA2. It refuses the following, and the message names the reason:
 

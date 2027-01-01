@@ -569,6 +569,31 @@ test "does not remove the archive when a byte of its zip file is wrong outside t
     }
 }
 
+test "removes an archive that torrent7z signed, but not one with a signature that is not at the end" {
+    let whole = sealed(parts_of(mixed()))
+    for version in [1u8, 3] {
+        let signed = whole.clone()
+        signed.push_bytes([0x5c, 0xb7, 0x8a, 0x28])
+        signed.push_bytes(TORRENT7Z_MARK)
+        signed.push(version)
+        signed.push_bytes(TORRENT7Z_NAME)
+        assert converted(signed, remove: true)?.error == ""
+
+        let twice = signed.clone()
+        twice.push_bytes(signed.view_of()[whole.len()..])
+        let longer = signed.clone()
+        longer.push(0)
+        let other_mark = signed.clone()
+        other_mark[whole.len() + 4] = 0
+        let other_name = signed.clone()
+        other_name[signed.len() - 1] = 'b'
+        for input in [twice, longer, other_mark, other_name] {
+            assert converted(input)?.error == ""
+            assert converted(input, remove: true)?.error == "it has bytes that belong to no file, so -r does not remove it"
+        }
+    }
+}
+
 test "does not remove an archive with bytes that belong to nothing" {
     let parts = parts_of(mixed())
     let appended = sealed(parts)

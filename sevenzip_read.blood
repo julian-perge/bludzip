@@ -11,6 +11,12 @@ pub const MAX_ITEMS: u64 = 1_000_000
 
 priv const SIGNATURE: [u8; 6] = [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]
 priv const START_LEN: u64 = 32
+
+/// The program torrent7z signs an archive with 38 bytes at its end: a checksum of 4 bytes, this
+/// mark, a byte for the version and this name. They hold no data of a file.
+priv const TORRENT7Z_MARK: [u8; 16] = [0xa9, 0x9f, 0xd1, 0x57, 0x08, 0xa9, 0xd7, 0xea, 0x29, 0x64, 0xb2, 0x36, 0x1b, 0x83, 0x52, 0x33]
+priv const TORRENT7Z_NAME: [u8; 17] = b"torrent7z_0.9beta"
+priv const TORRENT7Z_LEN: u64 = 38
 /// A zip entry can have a name of one byte less at most.
 priv const NAME_LIMIT: u64 = 1024
 
@@ -114,7 +120,7 @@ pub fn Archive.read(file: std.os.Fd) -> Archive needs { std.sys.Fs } fails { Err
                 for it in files {
                     if it.content is .Data { folder, .. } { used.push(span_of(streams.folders[folder])) }
                 }
-                return Archive { folders: move streams.folders, files, has_spare_bytes: has_gap(mut used, file_size) }
+                return Archive { folders: move streams.folders, files, has_spare_bytes: has_gap(mut used, file_size - signature_len(file, file_size)?) }
             },
             PACKED_HEADER => {
                 let streams = read_streams(mut r, header_at)?
@@ -130,6 +136,15 @@ pub fn Archive.read(file: std.os.Fd) -> Archive needs { std.sys.Fs } fails { Err
 
 priv fn span_of(folder: Folder) -> Span { Span { from_byte: folder.packed_at, to: folder.packed_at + folder.packed_size } }
 
+/// The length of the signature of torrent7z at the end of the file, or 0.
+priv fn signature_len(file: std.os.Fd, file_size: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if file_size < START_LEN + TORRENT7Z_LEN { return 0 }
+    let tail = std.sys.Fs.read_exact_at(file, file_size - TORRENT7Z_LEN, TORRENT7Z_LEN)?
+    let is_signed = std.bytes.starts_with(tail.view_of()[4..], TORRENT7Z_MARK) && std.bytes.eq(tail.view_of()[21..], TORRENT7Z_NAME)
+    if is_signed { TORRENT7Z_LEN } else { 0 }
+}
+
+/// Whether some bytes before `file_size` are in none of the spans.
 priv fn has_gap(mut used: Vec<Span>, file_size: u64) -> bool {
     used.sort_by { a, b => a.from_byte.cmp(b.from_byte) }
     let filled = 0u64
