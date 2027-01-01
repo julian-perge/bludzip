@@ -198,8 +198,8 @@ priv fn shorten(order: [u16], symbols: u64, longest: u64, too_long: u64, mut per
 @derive(Copy)
 priv struct Step { symbol: u8, extra: u8 = 0 }
 
-priv fn step_extra_bits(symbol: u64) -> u64 {
-    match symbol { 16 => 2, 17 => 3, 18 => 7, _ => 0 }
+priv fn Step.extra_bits(s: Step) -> u64 {
+    match s.symbol { REPEAT_LENGTH => 2, REPEAT_ZERO => 3, REPEAT_ZERO_LONG => 7, _ => 0 }
 }
 
 /// Appends the steps that describe the lengths of `codes`, with each run as long as allowed.
@@ -320,9 +320,7 @@ pub fn Block.write(mut b: Block, stored: Option<[u8]>, last: bool, mut out: Vec<
     while listed > 4 && step_codes[HEADER_ORDER[listed - 1].to_u64()].length == 0 { listed -= 1 }
 
     let header_bits = 14 + 3 * listed
-    for symbol in 0..LENGTH_CODES {
-        header_bits += step_counts[symbol].to_u64() * (step_codes[symbol].length.to_u64() + step_extra_bits(symbol))
-    }
+    for step in steps { header_bits += step_codes[step.symbol.to_u64()].length.to_u64() + step.extra_bits() }
     let dynamic_bytes = (header_bits + body_bits(b, literals, distances) + 3 + 7) / 8
     let fixed_bytes = (body_bits(b, FIXED_LITERALS, FIXED_DISTANCES) + 3 + 7) / 8
     let final_bit: u64 = if last { 1 } else { 0 }
@@ -345,7 +343,7 @@ pub fn Block.write(mut b: Block, stored: Option<[u8]>, last: bool, mut out: Vec<
         for step in steps {
             let code = step_codes[step.symbol.to_u64()]
             put_bits(mut b, code.bits.to_u64(), code.length.to_u64(), mut out)
-            put_bits(mut b, step.extra.to_u64(), step_extra_bits(step.symbol.to_u64()), mut out)
+            put_bits(mut b, step.extra.to_u64(), step.extra_bits(), mut out)
         }
         write_symbols(mut b, literals, distances, dynamic_bytes, mut out)
     }

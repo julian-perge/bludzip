@@ -106,8 +106,7 @@ pub fn Encoder.write(mut e: Encoder, input: [u8], mut out: Vec<u8>) {
 
 /// Ends the stream. The next `write` starts a new one.
 pub fn Encoder.finish(mut e: Encoder, mut out: Vec<u8>) {
-    encode_until(mut e, e.filled.saturating_sub(MIN_LOOKAHEAD - 1), mut out)
-    // zlib also moves its window here, when the last of the input runs out past this point.
+    // zlib moves its window once more when the input ends past this point.
     encode_until(mut e, std.num.min(e.filled, WINDOW + MAX_DISTANCE), mut out)
     if e.at >= WINDOW + MAX_DISTANCE { slide(mut e) }
     encode_until(mut e, e.filled, mut out)
@@ -191,18 +190,28 @@ priv fn remember(mut e: Encoder, at: u64) -> u64 {
 /// Looks for a match at `at` that is longer than `length`, from the newest position to the oldest.
 /// The first one of the greatest length wins. Without one, the result has `length` itself.
 @overflow(wrap)
-priv fn longest_match(buffer: [u8], older: [u16], at: u64, newest: u64, length: u64, ahead: u64) -> Match {
+priv fn longest_match(buffer: [u8], older: [u16], at: u64, newest: u64, length: u64, ahead: u64) -> Match
+    requires buffer.len() == BUFFER + MARGIN && older.len() == WINDOW && at < BUFFER && newest < BUFFER && length < MAX_MATCH
+{
     let limit = at.saturating_sub(MAX_DISTANCE)
     let enough = std.num.min(MAX_MATCH, ahead)
     let depth = if length >= GOOD_MATCH { SHORT_SEARCH_DEPTH } else { SEARCH_DEPTH }
     let best = Match { length }
+    // A longer match has these bytes, the last ones that it needs: 3 when there is no match yet,
+    // and 4 after that.
+    let mask: u32 = if length < MIN_MATCH { 0xff_ffff } else { 0xffff_ffff }
+    let offset = length.saturating_sub(MIN_MATCH)
+    let needed = std.bytes.load_u32_le(buffer, at + offset) & mask
     let start = newest
     while true {
-        if buffer[start + best.length] == buffer[at + best.length] {
+        if std.bytes.load_u32_le(buffer, start + offset) & mask == needed {
             let equal = std.num.min(equal_bytes(buffer, at, start), enough)
             if equal > best.length {
                 best = Match { length: equal, start }
                 if equal == enough { break }
+                mask = 0xffff_ffff
+                offset = equal - MIN_MATCH
+                needed = std.bytes.load_u32_le(buffer, at + offset)
             }
         }
         start = older[start & (WINDOW - 1)].to_u64()
