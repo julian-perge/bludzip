@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 julian-perge
+namespace bludzip
+
+pub shareable service Owners {
+    /// Gives the open file `new` the owner and the group of the open file `old`.
+    fn copy(old: std.os.Fd, new: std.os.Fd)
+}
+
+/// Only root can give a file away, so this does nothing for other users. Like the permissions, the
+/// owner stays behind where the file system cannot store it.
+pub layer Owners.Live: Owners needs { OwnerCalls } {
+    fn copy(old: std.os.Fd, new: std.os.Fd) {
+        if std.os.current_euid() != .Some(0) { return }
+        let _ = try {
+            let stat = std.sys.zero_stat()
+            let _ = OwnerCalls.fstat(std.os.Fd.borrow(old).raw_fd(), mut stat)?
+            OwnerCalls.fchown(std.os.Fd.borrow(new).raw_fd(), std.sys.stat_uid(stat), std.sys.stat_gid(stat))?
+        }
+    }
+}
+
+pub shareable extern service OwnerCalls {
+    fn fstat(fd: i32, mut stat: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat"
+    fn fchown(fd: i32, user: u32, group: u32) -> i32 fails { std.os.Errno } = "fchown"
+}
+
+pub layer Owners.InMemory: Owners {
+    fn copy(_old: std.os.Fd, _new: std.os.Fd) {}
+}

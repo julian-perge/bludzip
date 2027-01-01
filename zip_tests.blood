@@ -10,7 +10,7 @@ priv struct Run {
 }
 
 priv fn converted(input: [u8], options: Options = Options {}) -> Run fails { std.sys.IoError } {
-    provide { std.sys.MemFs } {
+    provide { bludzip.Owners.InMemory, std.sys.MemFs } {
         std.sys.Fs.write("in.zip", input.to_vec())?
         let log = ""
         let error = ""
@@ -61,7 +61,7 @@ test "writes the bytes of trrntzip" {
 }
 
 test "keeps the permissions of the file" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, bludzip.OwnerCalls, bludzip.Owners.Live } {
         let dir = std.test.TempDir.new()?
         defer std.test.TempDir.close_quiet(move dir)
         let path = dir.join("in.zip")?
@@ -81,7 +81,7 @@ test "keeps the permissions of the file" {
 
 priv fn io_error_of(path: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
     try {
-        let _ = convert(path, .{}, { _ => }, || false)?
+        provide { bludzip.Owners.InMemory } { let _ = convert(path, .{}, { _ => }, || false)? }
         .None
     } catch {
         std.sys.IoError { kind, path: at } => .Some("${std.sys.IoError { kind, path: at }}"),
@@ -127,7 +127,7 @@ test "can stop at every chunk, and then leaves the file as it was" {
     let data = sample(3 * CHUNK)
     let input = archive_of([deflated("a", data.clone()), deflated("b", data.clone())])
     let want = converted(input)?
-    provide { std.sys.MemFs } {
+    provide { bludzip.Owners.InMemory, std.sys.MemFs } {
         let stops = 0u64
         loop {
             std.sys.Fs.write("in.zip", input)?

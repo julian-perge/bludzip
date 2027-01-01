@@ -2,5 +2,5 @@ Package {
     name: "bludzip"
     toolchain: "0.0.29"
     entry: "bludzip.main"
-    ffi: Ffi { symbols: ["kill", "signal"] }
+    ffi: Ffi { symbols: ["fchown", "fstat", "kill", "signal"] }
 }

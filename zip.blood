@@ -42,6 +42,10 @@ pub enum Error {
     BadName,
     UnlistedData,
     HardLinked { links: u64 },
+    /// Another program changed, replaced or deleted the file during the conversion.
+    Changed,
+    /// Another program did that twice. The newest version is at `kept`.
+    ChangedAgain { kept: str },
     /// The `stopped` function of [[convert]] said so.
     Stopped,
     Entry { name: Vec<u8>, fault: Fault },
@@ -92,6 +96,8 @@ impl std.Show for Error {
             .BadName => s.push("an entry name is empty, too long or has a NUL byte"),
             .UnlistedData => s.push("it has data that belongs to no entry"),
             .HardLinked { links } => s.push("it has $links hard links, and a conversion would leave the other names with the old file"),
+            .Changed => s.push("another program changed it during the conversion, so it was left alone"),
+            .ChangedAgain { kept } => s.push("another program changed it twice during the conversion, and its newest version is in $kept now"),
             .Stopped => s.push("stopped before the end"),
             .Entry { name, fault } => s.push("\"${std.text.from_utf8_lossy(name)}\": $fault"),
         }
@@ -124,10 +130,11 @@ pub fn is_temporary(name: str) -> bool { name.starts_with("bludzip-") && name.en
 
 /// Replaces the zip file at `path` with its TorrentZip form, unless it has that form already. On a
 /// failure, or when `stopped` answers true before the new file is complete, the file at `path`
-/// stays as it was. When `path` is a symbolic link, the file that it points to is replaced.
+/// stays as it was, or as another program left it in the meantime. When `path` is a symbolic link,
+/// the file that it points to is replaced.
 pub fn convert(
     path: str, options: Options, report: |Event| -> () from { report }, stopped: || -> bool from { stopped },
-) -> Outcome needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+) -> Outcome needs { bludzip.Owners, std.sys.Fs } fails { Error, std.sys.IoError } {
     try { replace(path, options, report, stopped)? } catch {
         // Reads and writes on an open file fail without a path.
         std.sys.IoError { kind, path: at } => fail std.sys.IoError { kind, path: if at.is_empty() { path.clone() } else { at } },
@@ -137,24 +144,27 @@ pub fn convert(
 
 priv fn replace(
     path: str, options: Options, report: |Event| -> () from { report }, stopped: || -> bool from { stopped },
-) -> Outcome needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+) -> Outcome needs { bludzip.Owners, std.sys.Fs } fails { Error, std.sys.IoError } {
     // Like trrntzip, refuse a file that the user may not change.
     let source = std.sys.Fs.open(path, .ReadWrite)?
     defer std.sys.Fs.close_quiet(move source)
+    let old = std.sys.Fs.stat_fd(source)?
     let archive = Archive.read(source)?
     if !options.force && archive.status(options.strip_directories) is .TorrentZip { return .AlreadyTorrentZip }
-    let old = std.sys.Fs.stat_fd(source)?
     if old.nlink > 1 { fail Error.HardLinked { links: old.nlink } }
     report(.Started)
 
     let (pid, nonce) = std.sys.Fs.temp_seed("bludzip")
     let real_path = if std.sys.Fs.lstat(path)?.kind is .Symlink { std.sys.Fs.resolve(path)? } else { path.clone() }
+    let seen = Seen.at(real_path, old)?
     let folder = std.path.parent(real_path) ?? "."
     let temp = std.path.join(folder, "bludzip-$pid-$nonce.tmp")
     let mode = old.mode.to_u32() & 0xfff
     let target = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .ReadWriteCreateNew, mode)?
     defer std.sys.Fs.close_quiet(move target)
-    errdefer discard(temp)
+    let temp_is_ours = true
+    errdefer if temp_is_ours { discard(temp) }
+    bludzip.Owners.copy(source, target)
     // The umask can take bits away. Like trrntzip, go on when the file system cannot give them back.
     let _ = try std.sys.set_file_mode(target, mode)
 
@@ -186,7 +196,7 @@ priv fn replace(
     let _ = writer.finish()?
     std.sys.Fs.sync(target, .Ordered)?
     if stopped() { fail Error.Stopped }
-    std.sys.Fs.rename(temp, real_path)?
+    put_in_place(seen, source, target, temp, real_path, mut temp_is_ours)?
     .Rewritten { entries: writer.count, bytes }
 }
 

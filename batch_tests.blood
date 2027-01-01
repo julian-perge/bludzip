@@ -5,7 +5,7 @@ namespace bludzip.batch
 priv struct Got { ending: Ending, out: str, err: str }
 
 priv fn run_with(paths: [str], settings: Settings = .{}, signal: Option<std.sys.Signal> = .None) -> Got needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed, std.sys.IoError } {
-    provide { std.sys.Clock.Fixed, std.sys.Signals.Test, std.sys.Stdio.Capture } {
+    provide { bludzip.Owners.InMemory, std.sys.Clock.Fixed, std.sys.Signals.Test, std.sys.Stdio.Capture } {
         let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
         defer { let _ = try watcher.close() }
         if signal is .Some(s) { std.sys.Signals.Test.inject(s) }
@@ -113,12 +113,58 @@ test "reports the temporary file of a killed run once, and keeps it" {
     }
 }
 
+priv layer OtherProgram: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        std.sys.Fs.rename("newer", "a.zip")?
+    }
+    ..
+}
+
+test "counts a file that another program replaces as failed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let small = std.sys.Fs.read("fixtures/small.zip")?
+        let done = std.sys.Fs.read("fixtures/small.tzip")?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("a.zip", small)?
+            std.sys.Fs.write("done.zip", done)?
+            std.sys.Fs.write("newer", b"of the other program".to_vec())?
+            provide { OtherProgram } {
+                let got = run_with(["a.zip", "done.zip"])?
+                assert got.ending.status == 1
+                assert got.err == "bludzip: a.zip: another program changed it during the conversion, so it was left alone\n"
+                assert got.out.ends_with("\n0 converted, 1 already done, 0 refused, 1 failed\n")
+            }
+            assert std.sys.Fs.read_text("a.zip")? == "of the other program"
+        }
+    }
+}
+
 priv layer SlowerThanSignals: std.sys.Fs needs { std.sys.Clock, std.sys.Fs } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
         std.sys.Clock.sleep(std.time.Duration { ns: (3 * SIGNAL_POLL_NS).to_i64() })
         std.sys.Fs.open(path, how)?
     }
     ..
+}
+
+test "an output that nobody reads stops the run and leaves the next files as they were" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let small = std.sys.Fs.read("fixtures/small.zip")?
+        provide { std.sys.MemFs } {
+            for name in ["a.zip", "b.zip", "c.zip"] { std.sys.Fs.write(name, small)? }
+            provide { SlowerThanSignals } {
+                provide { bludzip.Owners.InMemory, std.sys.Signals.Test, std.sys.Stdio.BrokenPipe } {
+                    let watcher = std.sys.Signals.open([.Int])?
+                    defer { let _ = try watcher.close() }
+                    let journal = Journal {}
+                    assert run(["a.zip", "b.zip", "c.zip"], .{}, watcher, mut journal).status == 1
+                }
+            }
+            for name in ["b.zip", "c.zip"] { assert std.sys.Fs.read(name)? == small }
+            assert std.sys.Fs.list(".")?.len() == 3
+        }
+    }
 }
 
 test "a signal stops the run and leaves every file as it was" {

@@ -10,10 +10,16 @@ pub struct Journal {
     pub error_log: Option<str> = .None
     /// Whether a message could not be written to its place. The run goes on without it.
     pub lost: bool = false
+    /// Whether the output is a pipe that nobody reads any more.
+    pub closed: bool = false
 }
 
 pub fn Journal.say(mut j: Journal, line: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    if !(try std.sys.Stdio.write_out("$line\n")).is_ok() { j.lost = true }
+    match try std.sys.Stdio.write_out("$line\n") {
+        .Ok(_) => {},
+        .Err(std.sys.IoError { kind: .BrokenPipe, .. }) => j.closed = true,
+        .Err(_) => j.lost = true,
+    }
     j.note(line)
 }
 

@@ -32,10 +32,17 @@ The exit status is 0 when every file is a TorrentZip file now, and 1 when not. A
 run that SIGINT, SIGTERM or SIGHUP stops leaves the files in work as they were.
 """
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, SignalCalls, std.tasks.PoolTasks } {
+pub fn main() -> u8 fails { std.os.Errno } {
+    provide { std.sys.Host, OwnerCalls, Owners.Live, SignalCalls, std.tasks.PoolTasks } {
         let signals = [s for s in [std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup] if !is_ignored(s)]
+        // SIGPIPE would end the program before it can delete its temporary files.
+        let pipe_guard = std.sys.ignore_sigpipe_scoped()?
         let ending = run(std.os.args(), signals)
+        if ending.output_closed {
+            pipe_guard.reraise()
+        } else {
+            pipe_guard.restore()
+        }
         if ending.signal is .Some(s) {
             // End by the signal itself, so that a shell loop around this program stops too.
             let (pid, _) = std.sys.Fs.temp_seed("")
@@ -129,7 +136,7 @@ priv fn parse_workers(text: str) -> u64 fails { BadUsage } {
 
 priv fn run(
     args: [str], signals: [std.sys.Signal],
-) -> bludzip.batch.Ending needs { std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+) -> bludzip.batch.Ending needs { Owners, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
     let request = parse(args) catch {
         BadUsage { why } => {
             std.sys.Stdio.eprintln("bludzip: $why\n$USAGE")
@@ -138,12 +145,13 @@ priv fn run(
     }
     try {
         match request {
-            .Help => std.sys.Stdio.write_out("$VERSION\n$USAGE\n$HELP")?,
+            .Help => std.sys.Stdio.write_out("$VERSION\n$USAGE\n$HELP\n")?,
             .Version => std.sys.Stdio.write_out("$VERSION\n")?,
             .Convert { work } => return convert(work, signals)?,
         }
         .{ status: 0 }
     } catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => .{ status: 1, output_closed: true },
         e => {
             std.sys.Stdio.eprintln("bludzip: $e")
             .{ status: 1 }
@@ -153,7 +161,7 @@ priv fn run(
 
 priv fn convert(
     work: Work, signals: [std.sys.Signal],
-) -> bludzip.batch.Ending needs { std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+) -> bludzip.batch.Ending needs { Owners, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let journal = bludzip.batch.Journal {}
     if work.log_folder is .Some(folder) && !folder.is_empty() {
         let time = std.time.format_rfc3339(bludzip.batch.whole_second(std.sys.Clock.wall())).replace(":", "-")

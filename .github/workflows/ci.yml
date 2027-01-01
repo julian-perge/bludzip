@@ -88,6 +88,58 @@ jobs:
           wait "$pid"
           "$program" big.zip | grep -x 'big.zip: already a TorrentZip file'
 
+      - name: Change a file while the built program converts it
+        run: |
+          mkdir "$RUNNER_TEMP/changes"
+          program=$PWD/bludzip
+          small=$PWD/fixtures/small.zip
+          cd "$RUNNER_TEMP/changes"
+          echo added > added.txt
+          change() {
+            cp ../signals/before big.zip
+            "$program" big.zip 2> message & pid=$!
+            until ls bludzip-*.tmp 2> /dev/null; do sleep 0.05; done
+            "$@"
+            cp big.zip wanted
+            status=0
+            wait "$pid" || status=$?
+            test "$status" -eq 1
+            grep 'big.zip: another program changed it' message
+            cmp big.zip wanted
+            test "$(echo *)" = 'added.txt big.zip message wanted'
+          }
+          cp "$small" newer.zip
+          change mv newer.zip big.zip
+          change zip -q big.zip added.txt
+          unzip -l big.zip | grep added.txt
+
+      - name: Close the output of the built program
+        run: |
+          mkdir "$RUNNER_TEMP/pipe"
+          program=$PWD/bludzip
+          cp fixtures/small.zip "$RUNNER_TEMP/pipe/1.zip"
+          cd "$RUNNER_TEMP/pipe"
+          for name in 2 3 4; do cp ../signals/before "$name.zip"; done
+          set +e
+          "$program" -j2 . | head -n 1
+          status=${PIPESTATUS[0]}
+          set -e
+          test "$status" -eq $((128 + $(kill -l PIPE)))
+          cmp 4.zip ../signals/before
+          test "$(echo *)" = '1.zip 2.zip 3.zip 4.zip'
+
+      - name: Keep the owner of a file as root, and only then
+        if: runner.os == 'Linux'
+        run: |
+          cp fixtures/small.zip "$RUNNER_TEMP/owned.zip"
+          chmod 660 "$RUNNER_TEMP/owned.zip"
+          sudo chown 1234:2345 "$RUNNER_TEMP/owned.zip"
+          sudo ./bludzip "$RUNNER_TEMP/owned.zip"
+          test "$(stat -c '%u %g %a' "$RUNNER_TEMP/owned.zip")" = '1234 2345 660'
+          sudo chown "$(id -u):2345" "$RUNNER_TEMP/owned.zip"
+          ./bludzip -f "$RUNNER_TEMP/owned.zip"
+          test "$(stat -c '%u %g %a' "$RUNNER_TEMP/owned.zip")" = "$(id -u) $(id -g) 660"
+
       - name: Run the program for older CPUs without AVX2
         if: matrix.cpu
         run: |

@@ -20,6 +20,7 @@ pub struct Settings {
 pub struct Ending {
     pub status: u8
     pub signal: Option<std.sys.Signal> = .None
+    pub output_closed: bool = false
 }
 
 /// Tells two files apart. File systems that merge several disks can give two files one number, so
@@ -55,10 +56,11 @@ priv struct Finished {
 }
 
 /// Converts the zip files at `paths` and in the folders at `paths`. A file that cannot be converted
-/// does not stop the others. A signal from `watcher` does: the files in work stay as they were.
+/// does not stop the others. A signal from `watcher` does, and so does an output that nobody reads
+/// any more: the files in work stay as they were.
 pub fn run(
     paths: [str], settings: Settings, watcher: std.sys.SignalWatcher, mut journal: Journal,
-) -> Ending needs { std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+) -> Ending needs { bludzip.Owners, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
     let batch = Batch {}
     let has_folder = false
     for path in paths {
@@ -81,6 +83,7 @@ pub fn run(
             results.close()
         }
         loop {
+            if journal.closed { stop.store(true, .Release) }
             if signal.is_none() {
                 signal = (try std.sys.Signals.try_recv(watcher)).ok() ?? .None
                 if signal is .Some(s) {
@@ -117,7 +120,9 @@ pub fn run(
         let rest = if not_finished > 0 { ", $not_finished not finished" } else { "" }
         journal.say("$converted converted, $already already done, ${batch.refused} refused, ${batch.failed} failed$rest")
     }
-    Ending { status: if batch.refused + batch.failed + not_finished > 0 { 1 } else { 0 }, signal }
+    if journal.closed && not_finished > 0 { journal.complain("stopped, because nobody reads the output any more") }
+    let is_done = batch.refused + batch.failed + not_finished == 0 && !journal.closed
+    Ending { status: if is_done { 0 } else { 1 }, signal, output_closed: journal.closed }
 }
 
 priv fn name_of(s: std.sys.Signal) -> str {
@@ -131,7 +136,7 @@ priv fn name_of(s: std.sys.Signal) -> str {
 
 priv fn convert_one(
     path: str, options: bludzip.zip.Options, keep_notes: bool, stop: std.sync.Atomic<bool>,
-) -> Finished needs { std.sys.Fs } {
+) -> Finished needs { bludzip.Owners, std.sys.Fs } {
     let notes: Vec<str> = []
     if stop.load(.Acquire) { return Finished { path: path.clone(), result: .NotFinished, notes } }
     let result: Result = try {
@@ -143,7 +148,10 @@ priv fn convert_one(
     } catch {
         std.sys.IoError { kind, path: at } => .Failed { why: explain(path, std.sys.IoError { kind, path: at }) },
         bludzip.zip.Error.Stopped => .NotFinished,
-        e => .Refused { why: "$path: $e" },
+        e => {
+            let why = "$path: $e"
+            if e is .Changed | .ChangedAgain { .. } { .Failed { why } } else { .Refused { why } }
+        },
     }
     Finished { path: path.clone(), result, notes }
 }

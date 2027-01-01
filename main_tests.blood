@@ -7,7 +7,7 @@ namespace bludzip
 priv struct Result { status: u8, out: str, err: str }
 
 priv fn captured(args: [str], input: str = "") -> Result needs { std.sys.Fs, std.tasks.Tasks } fails { std.Malformed } {
-    provide { std.sys.Clock.Fixed, std.sys.Signals.Test, std.sys.Stdio.Capture } {
+    provide { Owners.InMemory, std.sys.Clock.Fixed, std.sys.Signals.Test, std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text(input)
         let ending = run(args, [.Int, .Term, .Hup])
         Result { status: ending.status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
@@ -30,7 +30,7 @@ test "shows its version and its help" {
         }
         for flag in ["-h", "-?", "--help", "-sh"] {
             let got = captured([flag.clone()])?
-            assert got.status == 0 && got.out.contains("\n$USAGE\n") && got.out.contains("\n  -jN ")
+            assert got.status == 0 && got.out.contains("\n$USAGE\n") && got.out.contains("\n  -jN ") && got.out.ends_with(".\n")
         }
     }
 }
@@ -252,7 +252,7 @@ test "converts the files also when nobody can read the messages, but does not ca
         provide { std.sys.MemFs } {
             std.sys.Fs.write("a.zip", files.small)?
             std.sys.Fs.write("b.zip", files.small)?
-            provide { std.sys.Clock.Fixed, std.sys.Signals.Test, std.sys.Stdio.Full } {
+            provide { Owners.InMemory, std.sys.Clock.Fixed, std.sys.Signals.Test, std.sys.Stdio.Full } {
                 assert run(["a.zip", "b.zip"], [.Int]).status == 1
             }
             for name in ["a.zip", "b.zip"] { assert std.sys.Fs.read(name)? == files.small_done }
