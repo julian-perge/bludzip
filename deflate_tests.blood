@@ -6,8 +6,7 @@
 /// of macOS writes the same bytes. A hash over more than one input covers the joined outputs.
 namespace bludzip.deflate
 
-/// The example generator of `rand` in the C standard, so that any language can repeat the inputs.
-priv fn draw(mut state: u64, below: u64) -> u64 {
+priv fn c_rand(mut state: u64, below: u64) -> u64 {
     state = (state * 1_103_515_245 + 12_345) & 0x7fff_ffff
     (state >> 16) % below
 }
@@ -16,7 +15,7 @@ priv fn zeros(size: u64) -> Vec<u8> { Vec.filled(size, 0) }
 
 priv fn noise(size: u64, symbols: u64, seed: u64) -> Vec<u8> {
     let state = seed
-    [draw(mut state, symbols).to_u8() for _ in 0..size]
+    [c_rand(mut state, symbols).to_u8() for _ in 0..size]
 }
 
 priv fn text(size: u64, seed: u64) -> Vec<u8> {
@@ -24,29 +23,27 @@ priv fn text(size: u64, seed: u64) -> Vec<u8> {
     let state = seed
     let bytes: Vec<u8> = []
     while bytes.len() < size {
-        bytes.push_bytes(words[draw(mut state, words.len())])
-        bytes.push(if draw(mut state, 12) == 0 { '\n' } else { ' ' })
+        bytes.push_bytes(words[c_rand(mut state, words.len())])
+        bytes.push(if c_rand(mut state, 12) == 0 { '\n' } else { ' ' })
     }
     bytes.truncate(size)
     bytes
 }
 
-/// Noise that repeats itself from `distance` bytes back, with a wrong byte now and then.
 priv fn repeat(size: u64, distance: u64) -> Vec<u8> {
     let bytes = noise(size, 256, distance)
     let state = distance
     for at in distance..size {
-        if draw(mut state, 700) > 0 { bytes[at] = bytes[at - distance] }
+        if c_rand(mut state, 700) > 0 { bytes[at] = bytes[at - distance] }
     }
     bytes
 }
 
-/// Bytes with the counts of the Fibonacci numbers, which ask for codes of more than 15 bits.
-priv fn fibonacci(size: u64) -> Vec<u8> {
+priv fn counts_for_codes_over_15_bits(size: u64) -> Vec<u8> {
     let state = size
     let bytes: Vec<u8> = []
     while bytes.len() < size {
-        let left = draw(mut state, 28_656)
+        let left = c_rand(mut state, 28_656)
         let count: u64 = 1
         let next: u64 = 1
         let symbol: u8 = 0
@@ -62,21 +59,20 @@ priv fn fibonacci(size: u64) -> Vec<u8> {
     bytes
 }
 
-/// Copies from every distance, between runs of noise, text and zeros.
 priv fn mixture(size: u64, seed: u64) -> Vec<u8> {
     let state = seed
     let bytes: Vec<u8> = noise(300, 256, seed)
     while bytes.len() < size {
-        let piece = [1u64, 3, 20, 300, 4_000][draw(mut state, 5)]
-        match draw(mut state, 8) {
+        let piece = [1u64, 3, 20, 300, 4_000][c_rand(mut state, 5)]
+        match c_rand(mut state, 8) {
             0 => bytes.push_bytes(noise(piece, 256, state))
             1 => bytes.push_bytes(noise(piece * 8, 5, state))
             2 => bytes.push_bytes(text(piece * 4, state))
             3 => bytes.push_bytes(zeros(piece * 2))
             _ => {
-                let farthest: u64 = 2 << draw(mut state, 15)
-                let distance = draw(mut state, std.num.min(bytes.len(), farthest)) + 1
-                let length = draw(mut state, 270) + 3
+                let farthest: u64 = 2 << c_rand(mut state, 15)
+                let distance = c_rand(mut state, std.num.min(bytes.len(), farthest)) + 1
+                let length = c_rand(mut state, 270) + 3
                 for _ in 0..length { bytes.push(bytes[bytes.len() - distance]) }
             }
         }
@@ -85,7 +81,6 @@ priv fn mixture(size: u64, seed: u64) -> Vec<u8> {
     bytes
 }
 
-/// Literals that are cheapest in a dynamic block, then matches from one distance only, 1 to 4.
 priv fn one_distance(seed: u64) -> Vec<u8> {
     let distance = seed % 4 + 1
     let bytes = noise(160, 32, seed)
@@ -93,7 +88,6 @@ priv fn one_distance(seed: u64) -> Vec<u8> {
     bytes
 }
 
-/// Noise with a copy of 3 bytes from `distance` back in every 50 bytes.
 priv fn short_copies(distance: u64) -> Vec<u8> {
     let bytes = noise(20_000, 128, distance)
     for at in distance..bytes.len() {
@@ -102,21 +96,19 @@ priv fn short_copies(distance: u64) -> Vec<u8> {
     bytes
 }
 
-/// A match of 43 bytes behind `between` positions with the same hash. When `held` is above 0, a
-/// match of that length starts one byte earlier.
-priv fn deep_match(between: u64, held: u64) -> Vec<u8> {
+priv fn deep_match(same_hash_between: u64, length_one_byte_earlier: u64) -> Vec<u8> {
     let long = std.slice.to_vec(b"abc")
     long.push_bytes(noise(40, 128, 5))
     let bytes = long.clone()
     bytes.push_bytes(long)
     let state: u64 = 3
-    for _ in 0..between {
+    for _ in 0..same_hash_between {
         bytes.push_bytes(b"abc")
-        for _ in 0..4 { bytes.push(draw(mut state, 128).to_u8()) }
+        for _ in 0..4 { bytes.push(c_rand(mut state, 128).to_u8()) }
     }
-    if held > 0 {
+    if length_one_byte_earlier > 0 {
         bytes.push('q')
-        bytes.push_bytes(long[0..held - 1])
+        bytes.push_bytes(long[0..length_one_byte_earlier - 1])
         bytes.push(0)
     }
     bytes.push('q')
@@ -193,7 +185,7 @@ test "encodes blocks with one distance symbol like zlib" {
 }
 
 test "encodes skewed counts like zlib" {
-    assert hash([fibonacci(size) for size in [3_000u64, 30_000, 200_000]]) == "c48d7d824139e9e911da50daf269e29123239659061881a184314eb1cf40cce1"
+    assert hash([counts_for_codes_over_15_bits(size) for size in [3_000u64, 30_000, 200_000]]) == "c48d7d824139e9e911da50daf269e29123239659061881a184314eb1cf40cce1"
 }
 
 test "encodes mixtures like zlib" {
