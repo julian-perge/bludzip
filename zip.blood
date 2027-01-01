@@ -7,12 +7,22 @@
 /// File data goes through in chunks, so memory grows with the number of entries only.
 ///
 /// It refuses what trrntzip refuses. It also refuses these inputs, from which trrntzip makes a zip
-/// with other contents and reports success:
-/// - an entry that ends before its size is reached
+/// with other contents, or without some of the bytes, and reports success:
+/// - an entry that ends before its size is reached, or a deflate stream without its last block
+/// - a deflate stream that is longer than the size of its entry
+/// - an entry with the size 0 and a deflate stream that is damaged
+/// - an entry with more bytes after its deflate stream
+/// - a stored entry that takes more bytes than its size
+/// - an encrypted entry with the size 0 that has data
+/// - a directory entry with data or with a wrong CRC32, when the new archive leaves it out
+/// - bytes that belong to no entry, such as an entry that the central directory does not list, the
+///   signature block of an APK file, or anything after the end record. A data descriptor belongs to
+///   its entry when its values are right.
+/// - bytes between the zip64 end record and the end record
 /// - an entry in bzip2 format, of which trrntzip keeps the compressed bytes as the file
 /// - a name with a NUL byte, which trrntzip cuts off there
 /// - a name that differs between the local header and the central directory
-/// - a central directory with more entries than the end record counts
+/// - a central directory with more entries than the end record counts, or with other bytes after them
 /// - an archive with other data in front, such as the inner zip of a zip file that is cut off
 /// - an archive that is cut off inside its end record
 ///
@@ -29,6 +39,7 @@ pub enum Error {
     LeadingData,
     UnsupportedCount,
     BadName,
+    UnlistedData,
     Entry { name: Vec<u8>, fault: Fault },
 }
 
@@ -38,9 +49,11 @@ pub enum Fault {
     UnsupportedMethod { method: u16 },
     Encrypted,
     Truncated,
+    StoredTooLong,
     BadData,
     BadCrc,
     Duplicate,
+    DirectoryWithData,
     /// The compressed data reached 4 GiB, but the size was too small for a zip64 record. trrntzip
     /// fails here too. RomVault makes room for the record.
     PackedTooLarge,
@@ -53,9 +66,11 @@ impl std.Show for Fault {
             .UnsupportedMethod { method } => s.push("compression method $method is not supported"),
             .Encrypted => s.push("it is encrypted"),
             .Truncated => s.push("its data ends too early"),
+            .StoredTooLong => s.push("it is stored, but takes more bytes than its size"),
             .BadData => s.push("its compressed data is corrupt"),
             .BadCrc => s.push("CRC error"),
             .Duplicate => s.push("the archive has more than one entry with this name"),
+            .DirectoryWithData => s.push("it is a directory, but has data"),
             .PackedTooLarge => s.push("it is below 4 GiB, but not when compressed"),
         }
     }
@@ -71,6 +86,7 @@ impl std.Show for Error {
             .LeadingData => s.push("the archive does not start at the beginning of the file"),
             .UnsupportedCount => s.push("trrntzip cannot read an archive with exactly 65,535 entries"),
             .BadName => s.push("an entry name is empty, too long or has a NUL byte"),
+            .UnlistedData => s.push("it has data that belongs to no entry"),
             .Entry { name, fault } => s.push("\"${std.text.from_utf8_lossy(name)}\": $fault"),
         }
     }
@@ -102,6 +118,16 @@ pub enum Event {
 pub fn convert(
     path: str, options: Options, report: |Event| -> () from { report },
 ) -> Outcome needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    try { replace(path, options, report)? } catch {
+        // Reads and writes on an open file fail without a path.
+        std.sys.IoError { kind, path: at } => fail std.sys.IoError { kind, path: if at.is_empty() { path.clone() } else { at } },
+        e => fail e,
+    }
+}
+
+priv fn replace(
+    path: str, options: Options, report: |Event| -> () from { report },
+) -> Outcome needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     // Like trrntzip, refuse a file that the user may not change.
     let source = std.sys.Fs.open(path, .ReadWrite)?
     defer std.sys.Fs.close_quiet(move source)
@@ -122,34 +148,44 @@ pub fn convert(
     let writer = Writer.new(target)
     let bytes = 0u64
     let previous: Vec<u8> = []
+    let ends = Vec.filled(archive.entries.len(), 0u64)
     for step in archive.plan(options.strip_directories) {
         let entry = archive.entries[step.entry]
-        if step.dropped {
-            report(.Dropped { name: entry.name })
-            // Like trrntzip, refuse an empty directory that is in the archive twice.
-            previous = entry.name.clone()
-            continue
-        }
         let name = entry.name[step.name_from..]
-        if std.bytes.eq(name, previous) { fail Error.Entry { name: name.to_vec(), fault: .Duplicate } }
-        report(.Adding { name, old_name: entry.name, size: entry.size })
-        try { repack(archive, source, step.entry, name, mut writer)? } catch {
+        if !step.dropped {
+            if std.bytes.eq(name, previous) { fail Error.Entry { name: name.to_vec(), fault: .Duplicate } }
+            report(.Adding { name, old_name: entry.name, size: entry.size })
+        }
+        ends[step.entry] = try {
+            if step.dropped { end_of_empty(archive, source, step.entry)? } else { repack(archive, source, step.entry, name, mut writer)? }
+        } catch {
             std.sys.IoError { kind, path: at } => fail std.sys.IoError { kind, path: at },
             fault => fail Error.Entry { name: entry.name.clone(), fault },
         }
-        report(.Added)
+        report(if step.dropped { .Dropped { name } } else { .Added })
         bytes += entry.size
+        // Like trrntzip, refuse an empty directory that is in the archive twice, also when the
+        // first one was dropped.
         previous = name.to_vec()
     }
+    archive.check_filled(ends)?
     let _ = writer.finish()?
     std.sys.Fs.sync(target, .Ordered)?
     std.sys.Fs.rename(temp, path)?
     .Rewritten { entries: writer.count, bytes }
 }
 
+priv fn end_of_empty(archive: Archive, source: std.os.Fd, index: u64) -> u64 needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let reader = archive.open(source, index)?
+    let plain: Vec<u8> = []
+    reader.fill(mut plain)?
+    if !plain.is_empty() { fail Fault.DirectoryWithData }
+    reader.end(archive.entries[index])?
+}
+
 priv fn repack(
     archive: Archive, source: std.os.Fd, index: u64, name: [u8], mut writer: Writer,
-) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+) -> u64 needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
     let reader = archive.open(source, index)?
     let entry = archive.entries[index]
     writer.start(name, entry.size)
@@ -166,6 +202,7 @@ priv fn repack(
     encoder.finish(mut packed)
     writer.write(packed)?
     writer.finish_entry(entry.crc, entry.size)?
+    reader.end(entry)?
 }
 
 priv fn discard(temp: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(temp) }

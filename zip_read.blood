@@ -36,6 +36,8 @@ priv const END64_LEN: u64 = 56
 priv const LOCATOR64_LEN: u64 = 20
 priv const TAIL_LEN: u64 = 0xffff
 priv const NAME_LIMIT: u64 = 1024
+/// A signature, a CRC32 and two sizes of 8 bytes.
+priv const DESCRIPTOR_LIMIT: u64 = 24
 
 @derive(Copy, Eq)
 pub enum Seal {
@@ -58,6 +60,7 @@ pub struct Entry {
 pub struct Archive {
     pub entries: Vec<Entry>
     pub seal: Seal
+    priv directory_at: u64
     priv file_size: u64
 }
 
@@ -80,14 +83,23 @@ pub fn Archive.read(file: std.os.Fd) -> Archive needs { std.sys.Fs } fails { Err
     if end.size > end.at || end.offset > end.at - end.size { fail Error.BadDirectory }
     let start = end.at - end.size
     if start != end.offset { fail Error.LeadingData }
-    Archive { entries: read_directory(file, start, end)?, seal: read_seal(file, start, end.at, tail)?, file_size }
+    Archive {
+        entries: read_directory(file, start, end)?, seal: read_seal(file, start, end.at, tail)?,
+        directory_at: start, file_size,
+    }
 }
 
 priv fn find_end(file: std.os.Fd, file_size: u64, tail: [u8]) -> End needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let .Some(at) = std.bytes.rfind(tail, b"PK\x05\x06") else { fail Error.NotZip }
     let after = tail.len() - at
-    if after < END_LEN || after - END_LEN < std.bytes.load_u16_le(tail, at + 20).to_u64() { fail Error.NotZip }
-    if find_end64(file, file_size, tail)? is .Some(end) { return end }
+    if after < END_LEN { fail Error.NotZip }
+    let comment_len = std.bytes.load_u16_le(tail, at + 20).to_u64()
+    if after - END_LEN < comment_len { fail Error.NotZip }
+    if after - END_LEN > comment_len { fail Error.UnlistedData }
+    if find_end64(file, file_size, tail)? is .Some(end) {
+        if end.at + END64_LEN + LOCATOR64_LEN != file_size - after { fail Error.BadDirectory }
+        return end
+    }
     let count = std.bytes.load_u16_le(tail, at + 8)
     if std.bytes.load_u32_le(tail, at + 4) != 0 || std.bytes.load_u16_le(tail, at + 10) != count { fail Error.MultiDisk }
     End {
@@ -164,8 +176,7 @@ priv fn read_directory(file: std.os.Fd, start: u64, end: End) -> Vec<Entry> need
         entries.push(parse_entry(window.get(file, at, len)?, name_len, extra_len)?)
         at += len
     }
-    // More entries than the count says: a file with over 65535 entries and no zip64 record.
-    if end.at - at >= 4 && std.bytes.load_u32_le(window.get(file, at, 4)?, 0) == CENTRAL_SIG { fail Error.BadDirectory }
+    if at != end.at { fail Error.BadDirectory }
     entries
 }
 
@@ -246,13 +257,14 @@ pub struct EntryReader {
 pub fn Archive.open(archive: Archive, file: view std.os.Fd, index: u64) -> EntryReader from { file } needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
     let entry = archive.entries[index]
     let packed_at = find_data(archive, file, entry)?
-    if entry.size > 0 && entry.flags & 1 != 0 { fail Fault.Encrypted }
+    if entry.packed > 0 && entry.flags & 1 != 0 { fail Fault.Encrypted }
     let stage = match entry.method {
         0 => Stage.Stored,
-        8 => Stage.Inflating { drained: true },
+        8 => if entry.packed == 0 && entry.size == 0 { Stage.Done } else { Stage.Inflating { drained: true } },
         _ => fail Fault.UnsupportedMethod { method: entry.method },
     }
     if stage is .Stored && entry.packed < entry.size { fail Fault.Truncated }
+    if stage is .Stored && entry.packed > entry.size { fail Fault.StoredTooLong }
     let decoder = std.compress.gzip.Decoder.with_options(.{ max_out: entry.size })
     let input = std.bytes.Bytes.with_capacity(CHUNK)
     input.push_bytes(GZIP_HEADER)
@@ -287,8 +299,6 @@ priv fn size_agrees(local: u32, size: u64) -> bool { local.to_u64() == LIMIT32 |
 /// `out` says that the entry is complete and that its CRC32 is right.
 pub fn EntryReader.fill(mut r: EntryReader, mut out: Vec<u8>) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
     out.clear()
-    // Like trrntzip, do not look at the compressed data of an empty file.
-    if r.expected_size == 0 { r.stage = .Done }
     if r.stage is .Stored {
         r.read_stored(mut out)?
     } else {
@@ -300,6 +310,36 @@ pub fn EntryReader.fill(mut r: EntryReader, mut out: Vec<u8>) needs { std.sys.Fs
         if r.made != r.expected_size { fail Fault.Truncated }
         if r.made_crc != r.expected_crc { fail Fault.BadCrc }
     }
+}
+
+/// Where the entry ends in the file, with its data descriptor. Call it after the last [[EntryReader.fill]].
+pub fn EntryReader.end(r: EntryReader, entry: Entry) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = std.bytes.Bytes.with_capacity(DESCRIPTOR_LIMIT)
+    let _ = std.sys.Fs.read_at(r.file, r.packed_at, DESCRIPTOR_LIMIT, mut found)?
+    let signed = std.bytes.starts_with(found, b"PK\x07\x08")
+    let fields_at = if signed { 4u64 } else { 0 }
+    for wide in [true, false] {
+        let fields: Vec<u8> = []
+        fields.push_u32_le(entry.crc)
+        for n in [entry.packed, entry.size] {
+            if wide { fields.push_u64_le(n) } else { fields.push_u32_le((n & LIMIT32).to_u32()) }
+        }
+        if std.bytes.starts_with(found.view_of()[fields_at..], fields) { return r.packed_at + fields_at + fields.len() }
+    }
+    r.packed_at
+}
+
+/// Checks that the entries fill the file up to the central directory. `ends[i]` is the
+/// [[EntryReader.end]] of entry `i`.
+pub fn Archive.check_filled(archive: Archive, ends: [u64]) fails { Error } {
+    let by_position = [i for i in 0..archive.entries.len()]
+    by_position.sort_by { a, b => archive.entries[a].header.cmp(archive.entries[b].header) }
+    let filled = 0u64
+    for i in by_position {
+        if archive.entries[i].header > filled { fail Error.UnlistedData }
+        filled = std.num.max(filled, ends[i])
+    }
+    if filled < archive.directory_at { fail Error.UnlistedData }
 }
 
 priv fn EntryReader.read_stored(mut r: EntryReader, mut out: Vec<u8>) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
@@ -318,30 +358,38 @@ priv fn EntryReader.inflate(mut r: EntryReader, mut out: Vec<u8>) needs { std.sy
     let budget = CHUNK - out.len()
     if r.stage is .InputDone {
         let _ = try { r.decoder.finish_bounded(budget, mut out)? } catch { e => fail fault_of(e) }
-        if r.decoder.is_finished() {
-            // A second gzip file inside the entry would also decode.
-            if r.decoder.members() != 1 { fail Fault.BadData }
-            r.stage = .Done
-        }
+        if r.decoder.is_finished() { r.stage = .Done }
         return
     }
+    let input = std.mem.take(mut r.input)
     if r.stage is .Inflating { drained: true } {
         if r.packed_left > 0 {
             let want = std.num.min(CHUNK, r.packed_left)
-            if std.sys.Fs.read_at(r.file, r.packed_at, want, mut r.input)? < want { fail Fault.Truncated }
+            if std.sys.Fs.read_at(r.file, r.packed_at, want, mut input)? < want { fail Fault.Truncated }
             r.packed_at += want
             r.packed_left -= want
         } else {
-            r.input.push_u32_le(r.expected_crc)
-            r.input.push_u32_le((r.expected_size & LIMIT32).to_u32())
+            input.push_u32_le(r.expected_crc)
+            input.push_u32_le((r.expected_size & LIMIT32).to_u32())
             r.stage = .InputDone
         }
     }
-    let input = std.mem.take(mut r.input)
-    let (_, made) = try { r.decoder.push_bounded(input, budget, mut out)? } catch { e => fail fault_of(e) }
+    if r.stage is .InputDone {
+        let last = input.len() - 1
+        let _ = r.decode(input.view_range(0, last), budget, mut out)?
+        // Bytes after the deflate stream that look like the trailer complete it too early.
+        if r.decoder.members() > 0 { fail Fault.BadData }
+        let _ = r.decode(input.view_range(last, last + 1), budget, mut out)?
+    } else {
+        r.stage = .Inflating { drained: r.decode(input, budget, mut out)? < budget }
+    }
     input.clear()
     r.input = move input
-    if r.stage is .Inflating { .. } { r.stage = .Inflating { drained: made < budget } }
+}
+
+priv fn EntryReader.decode(mut r: EntryReader, input: [u8], budget: u64, mut out: Vec<u8>) -> u64 fails { Fault } {
+    let (_, made) = try { r.decoder.push_bounded(input, budget, mut out)? } catch { e => fail fault_of(e) }
+    made
 }
 
 priv fn fault_of(e: std.compress.gzip.Error) -> Fault {

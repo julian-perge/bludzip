@@ -209,6 +209,124 @@ test "refuses damage that trrntzip reports as success" {
     assert converted(renamed)?.error == "\"name\": its local header does not match the central directory"
 }
 
+priv const UNLISTED: str = "it has data that belongs to no entry"
+
+priv fn directory_at(archive: [u8]) -> u64 { std.bytes.load_u32_le(archive, archive.len() - END_LEN + 16).to_u64() }
+
+priv fn insert_before_directory(archive: [u8], extra: [u8]) -> Vec<u8> {
+    let at = directory_at(archive)
+    let out = archive[..at].to_vec()
+    out.push_bytes(extra)
+    out.push_bytes(archive[at..])
+    out.put_u32_le(out.len() - END_LEN + 16, (at + extra.len()).to_u32())
+    out
+}
+
+priv fn append_with_shifted_offsets(front: [u8], archive: [u8]) -> Vec<u8> {
+    let out = front.to_vec()
+    out.push_bytes(archive)
+    out.put_u32_le(front.len() + directory_at(archive) + CENTRAL_LEN - 4, front.len().to_u32())
+    out.put_u32_le(out.len() - END_LEN + 16, (front.len() + directory_at(archive)).to_u32())
+    out
+}
+
+priv fn assert_refused(input: [u8], error: str) fails { std.sys.IoError } {
+    let got = converted(input)?
+    assert got.error == error
+    assert got.bytes == input.to_vec()
+}
+
+test "refuses data in an entry that claims to be empty" {
+    let real = std.compress.deflate.deflate(b"real data")
+    for flags in [0u16, 8] {
+        let item = Item { packed: .Some(real.clone()), flags, ..deflated("f", []) }
+        assert_refused(archive_of([item]), "\"f\": its compressed data is corrupt")?
+    }
+    let secret = Item { packed: .Some(Vec.filled(12, 7u8)), flags: 1, ..stored("f", "") }
+    assert_refused(archive_of([secret]), "\"f\": it is encrypted")?
+}
+
+test "accepts every form of an empty entry" {
+    let want = converted(archive_of([stored("f", "")]))?
+    assert want.outcome == .Some(.Rewritten { entries: 1, bytes: 0 })
+    let forms: [[u8]; 3] = [[], [3, 0], [1, 0, 0, 0xff, 0xff]]
+    for packed in forms {
+        for flags in [0u16, 8] {
+            let item = Item { packed: .Some(packed.to_vec()), flags, ..deflated("f", []) }
+            assert converted(archive_of([item]))?.bytes == want.bytes
+        }
+    }
+}
+
+test "refuses entry data that is longer than its size" {
+    for text in ["", "half"] {
+        let stored_more = Item { packed: .Some(b"half and half".to_vec()), ..stored("f", text) }
+        assert_refused(archive_of([stored_more]), "\"f\": it is stored, but takes more bytes than its size")?
+    }
+    let stream_more = Item { packed: .Some(std.compress.deflate.deflate(b"half and half")), ..deflated("f", b"half".to_vec()) }
+    assert_refused(archive_of([stream_more]), "\"f\": its compressed data is corrupt")?
+    for text in ["", "half"] {
+        let data = std.bytes.of_str(text)
+        let crc_and_size: Vec<u8> = []
+        crc_and_size.push_u32_le(std.hash.crc32(data))
+        crc_and_size.push_u32_le(data.len().to_u32())
+        let many_zeros = Vec.filled(70_000, 0u8)
+        for extra in [crc_and_size.view_of(), b"\x00", many_zeros, b"more"] {
+            let packed = std.compress.deflate.deflate(data)
+            packed.push_bytes(extra)
+            let got = converted(archive_of([Item { packed: .Some(packed), ..deflated("f", data.clone()) }]))?
+            assert got.outcome.is_none()
+        }
+    }
+}
+
+test "refuses to drop a directory entry with data" {
+    assert_refused(archive_of([stored("a/", "data"), stored("a/b", "x")]), "\"a/\": it is a directory, but has data")?
+    let hidden = Item { packed: .Some(std.compress.deflate.deflate(b"data")), ..deflated("a/", []) }
+    assert_refused(archive_of([hidden, stored("a/b", "x")]), "\"a/\": its compressed data is corrupt")?
+    let damaged = archive_of([stored("a/", ""), stored("a/b", "x")])
+    damaged[LOCAL_LEN] = 'A'
+    assert_refused(damaged, "\"a/\": its local header does not match the central directory")?
+
+    let kept = converted(archive_of([stored("a/", "data")]))?
+    assert contents(kept.bytes)? == [(b"a/".to_vec(), b"data".to_vec())]
+}
+
+test "refuses data that the directory does not list" {
+    let other = archive_of([stored("b", "y")])
+    let other_entry = other[..directory_at(other)]
+    for listed in [archive_of([]), archive_of([stored("a", "x")]), archive_of([stored("empty", "")])] {
+        for extra in [other_entry, b"PK\x03\x04", b"PK"] {
+            assert_refused(insert_before_directory(listed, extra), UNLISTED)?
+        }
+        let longer = listed.clone()
+        longer.push_bytes(other_entry)
+        assert_refused(longer, UNLISTED)?
+    }
+    assert_refused(append_with_shifted_offsets(archive_of([stored("a", "x")]), other), UNLISTED)?
+    let behind_zip64 = append_with_shifted_offsets(archive_of([stored("a", "x")], true), other)
+    assert_refused(behind_zip64, "the central directory is corrupt")?
+}
+
+test "accepts every form of a data descriptor, if it is right" {
+    let data = sample(300)
+    let packed = std.compress.deflate.deflate(data)
+    let plain = archive_of([deflated("f", data.clone())])
+    let want = converted(plain)?
+    for signature in ["", "PK\x07\x08"] {
+        for wide in [false, true] {
+            let descriptor = std.bytes.of_str(signature)
+            descriptor.push_u32_le(std.hash.crc32(data))
+            for n in [packed.len(), data.len()] {
+                if wide { descriptor.push_u64_le(n) } else { descriptor.push_u32_le(n.to_u32()) }
+            }
+            assert converted(insert_before_directory(plain, descriptor))?.bytes == want.bytes
+            descriptor[descriptor.len() - 1] = 9
+            assert_refused(insert_before_directory(plain, descriptor), UNLISTED)?
+        }
+    }
+}
+
 test "counts more than 65,535 entries, but not exactly that many" {
     let items = [stored("$i", "") for i in 0..65_536u64]
     let got = converted(archive_of(items, true))?
