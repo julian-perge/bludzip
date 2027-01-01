@@ -62,3 +62,7 @@ shellcheck blood
 - [0-wiz-0/trrntzip](https://github.com/0-wiz-0/trrntzip) is the maintained C version of TorrentZip and the model for bludzip.
 - The TorrentZip Team wrote [the original trrntzip](https://sourceforge.net/projects/trrntzip/) and its later versions. Its source names StatMat, shindakun, Ultrasubmarine, r3nh03k, goosecreature, gordonj, 0-wiz-0 and A.Miller.
 - [zlib](https://zlib.net/), by Jean-loup Gailly and Mark Adler, defines the compressed bytes of every TorrentZip file. Its minizip code reads and writes the zip files in trrntzip.
+
+## Licence
+
+bludzip is free software under the GNU General Public License, version 3 or, at your option, any later version. See [LICENSE](LICENSE). trrntzip is under version 2 or later of the same licence.
