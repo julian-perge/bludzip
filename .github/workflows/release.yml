@@ -1,0 +1,52 @@
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]*"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # These are the programs that the jobs above tested.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: programs
+
+      - name: Pack the programs
+        run: |
+          mkdir release
+          for name in bludzip-linux-x86-64 bludzip-macos-arm64; do
+            chmod +x "programs/$name/bludzip"
+            cp LICENSE "programs/$name/"
+            tar -czf "release/$name.tar.gz" --owner=0 --group=0 -C programs "$name"
+          done
+          cd release
+          sha256sum -- *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Compare the version with the tag
+        run: test "$(programs/bludzip-linux-x86-64/bludzip -v)" = "bludzip ${GITHUB_REF_NAME#v}"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          awk -v version="$version" '/^## / { found = ($2 == version); next } found' CHANGELOG.md > notes.md
+          test -s notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "bludzip $version" --notes-file notes.md release/*

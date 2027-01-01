@@ -7,6 +7,29 @@
 > [!WARNING]
 > bludzip replaces the zip file that you give it, and the tool is young. Keep a copy of every file that you cannot replace.
 
+## Download it
+
+[The newest release](https://github.com/julian-perge/bludzip/releases/latest) has two programs. [CHANGELOG.md](CHANGELOG.md) says what changed.
+
+| File | Runs on |
+|---|---|
+| `bludzip-macos-arm64.tar.gz` | macOS 15 or newer with Apple silicon |
+| `bludzip-linux-x86-64.tar.gz` | Linux with any x86-64 CPU and glibc 2.34 or newer, such as Ubuntu 22.04, Debian 12 or RHEL 9 |
+
+On a Mac, run these commands:
+
+```sh
+curl -fLO https://github.com/julian-perge/bludzip/releases/latest/download/bludzip-macos-arm64.tar.gz
+curl -fLO https://github.com/julian-perge/bludzip/releases/latest/download/SHA256SUMS
+shasum -a 256 --check --ignore-missing SHA256SUMS
+tar -xzf bludzip-macos-arm64.tar.gz
+./bludzip-macos-arm64/bludzip -v
+```
+
+On Linux, write `linux-x86-64` instead of `macos-arm64`, and `sha256sum` instead of `shasum -a 256`.
+
+The Mac program is not notarised by Apple. The commands above work as they are. When you download the file with a browser and unpack it in Finder, macOS refuses to run the program. Check the sum first, and then run `xattr -d com.apple.quarantine bludzip-macos-arm64/bludzip` once.
+
 ## Build it
 
 You need Clang 16 or newer, on macOS with Apple silicon or on Linux x86-64. You also need the Blood version that this project pins. When it is missing, `./blood` stops and prints the two commands that install it into `~/.local/share`. They do not change a Blood that is already installed in `~/.blood`.
@@ -15,10 +38,10 @@ You need Clang 16 or newer, on macOS with Apple silicon or on Linux x86-64. You 
 git clone https://github.com/julian-perge/bludzip
 cd bludzip
 ./blood build -o bludzip
-./bludzip -v               # prints "bludzip 0.0.1"
+./bludzip -v               # prints "bludzip 0.1.0"
 ```
 
-On an x86-64 computer, this program needs a CPU with AVX2. Put `BLOOD_CPU=generic` before `./blood build` to build for an older CPU. CI also builds that program for Linux. To download it, open the newest [CI run on `main`](https://github.com/julian-perge/bludzip/actions/workflows/ci.yml?query=branch%3Amain) while you are signed in to GitHub, and take the artifact `bludzip-linux-x86-64`. Then run `chmod +x bludzip`.
+On an x86-64 computer, this program needs a CPU with AVX2. Put `BLOOD_CPU=generic` before `./blood build` to build for an older CPU, as the published Linux program is.
 
 ## Use it
 

@@ -26,7 +26,7 @@ test "shows its version and its help" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         for flag in ["-v", "-V", "--version", "-qv"] {
             let got = captured([flag.clone()])?
-            assert got.status == 0 && got.out == "bludzip 0.0.1\n"
+            assert got.status == 0 && got.out == "bludzip 0.1.0\n"
         }
         for flag in ["-h", "-?", "--help", "-sh"] {
             let got = captured([flag.clone()])?

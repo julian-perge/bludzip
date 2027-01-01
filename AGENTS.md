@@ -9,6 +9,7 @@ A TorrentZip tool in Blood. The goal is output that is byte-identical to [trrntz
 - `main.blood` reads the options, `batch.blood` lists the files and shares them among the workers, `zip*.blood` converts one file, `owner.blood` keeps its owner, and `deflate*.blood` compresses.
 - `bench/` has the benchmarks. After a change to `bench/corpus.blood`, update the hashes in `bench/manifest.json`.
 - When you change an option or a message, also change the help text in `main.blood` and the section "Use it" in `README.md`.
+- A tag such as `v0.1.0` starts `.github/workflows/release.yml`, which runs CI and publishes the programs. Before the tag, set the version in `main.blood`, `main_tests.blood` and `README.md`, and add its section to `CHANGELOG.md`. That section becomes the release notes. Only the maintainer decides to release.
 
 Run these checks before each commit:
 
