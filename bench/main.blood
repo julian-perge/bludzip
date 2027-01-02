@@ -27,6 +27,12 @@ priv struct Options {
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
+        if std.sys.Env.var("GITHUB_ACTIONS") != .Some("true") ||
+            std.sys.Env.var("GITHUB_EVENT_NAME") != .Some("workflow_dispatch") ||
+            std.sys.Env.var("RUNNER_ENVIRONMENT") != .Some("github-hosted") {
+            std.sys.Stdio.eprintln("Use the manual Benchmarks workflow.")
+            return 1
+        }
         let words = std.os.args()
         try {
             if words.len() == 3 && words[0] == "stage" {

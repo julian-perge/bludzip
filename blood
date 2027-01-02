@@ -22,6 +22,12 @@ fi
 
 # These two commands change ~/.blood, whatever the settings below say.
 case "${1:-}" in
+  bench)
+    if [ "${GITHUB_ACTIONS:-}:${GITHUB_EVENT_NAME:-}:${RUNNER_ENVIRONMENT:-}" != true:workflow_dispatch:github-hosted ]; then
+      echo "./blood: use the manual Benchmarks workflow" >&2
+      exit 1
+    fi
+    ;;
   update | toolchain)
     echo "./blood: '$1' would change ~/.blood. Change the pin in package.blood instead." >&2
     exit 1

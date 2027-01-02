@@ -39,6 +39,11 @@ run that SIGINT, SIGTERM or SIGHUP stops leaves the files in work as they were.
 """
 
 pub fn main() -> u8 fails { std.os.Errno } {
+    if std.os.windows() {
+        provide { std.sys.Host, Owners.Unchanged, std.tasks.PoolTasks } {
+            return run(std.os.args(), [.Int, .Term, .Hup]).status
+        }
+    }
     provide { std.sys.Host, OwnerCalls, Owners.Live, SignalCalls, std.tasks.PoolTasks } {
         let signals = [s for s in [std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup] if !is_ignored(s)]
         // SIGPIPE would end the program before it can delete its temporary files.

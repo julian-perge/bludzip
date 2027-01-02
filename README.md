@@ -30,6 +30,8 @@ On Linux, write `linux-x86-64` instead of `macos-arm64`, and `sha256sum` instead
 
 The Mac program is not notarised by Apple. The commands above work as they are. When you download the file with a browser and unpack it in Finder, macOS refuses to run the program. Check the sum first, and then run `xattr -d com.apple.quarantine bludzip-macos-arm64/bludzip` once.
 
+The Windows x86-64 build is a CI artifact named `bludzip-windows-x86-64`. Download it from a successful CI run and extract `bludzip.exe`. It uses Windows console events and leaves ownership to Windows. The release archives above cover macOS and Linux.
+
 ## Build it
 
 On macOS with Apple silicon, use Apple Clang 17 or newer or LLVM Clang 18 or newer. On Linux x86-64, use Clang 16 or newer.
@@ -105,11 +107,27 @@ bludzip reads data that is stored or compressed with LZMA or LZMA2. It refuses t
 
 The memory for one archive is the size of its dictionary and a few MiB more, whatever the size of the files is. With a 64 MiB dictionary, an archive of 250 MB of data took 66 MiB. Very many files take more: 100,000 of them add about 40 MiB. When the files are in another order than in the zip file, bludzip needs disk space for a second temporary file, which is at most as large as the zip file.
 
+## How bloodzip differs
+
+[Podolskiro/bloodzip](https://github.com/Podolskiro/bloodzip/tree/994168d975661dfd41822cda2513a8264eb7df51) packs and extracts files. bludzip converts archives to the bytes that trrntzip writes. To use both, pack a normal ZIP with bloodzip and convert it with bludzip.
+
+| Input | What the comparison showed |
+| --- | --- |
+| `fixtures/small.zip` and `fixtures/sort-unsorted.zip` | bloodzip extracted five files. Packing the two directories as ZIP preserved all five. Info-ZIP tested the ZIP and extracted the same contents after conversion. bludzip and [trrntzip](https://github.com/0-wiz-0/trrntzip/tree/fff9b0ccd7baf9c6fa275300aab3f482eb7b46a4) removed both directory entries and wrote identical archives. |
+| The same directories packed as `.bloodzip` | bloodzip recovered all five files. Both 7zz 26.07 and bludzip refused the container. This round trip checks contents, with no independent decoder for the format in this comparison. |
+| `fixtures/dupe.zip` and `fixtures/truncated.zip` | Both programs refused the duplicate name and the damaged archive. |
+
+Keep the streaming converter, the encoder that matches zlib and the checks before replacing an input. The [bloodzip format](https://github.com/Podolskiro/bloodzip/blob/994168d975661dfd41822cda2513a8264eb7df51/packed.blood) wraps a stored ZIP in compressed blocks with filters and its own checksum. Its packer builds archives in memory. Supporting that format would require a separate decoder, limits on expanded blocks and an independent set of reference files. Keep bloodzip for those archives and use 7-Zip for unsupported 7z methods.
+
+The best candidates to reuse are tests. Adapt the Windows device names and path collisions from [name handling](https://github.com/Podolskiro/bloodzip/blob/994168d975661dfd41822cda2513a8264eb7df51/names.blood) and the conflict checks in [unpack](https://github.com/Podolskiro/bloodzip/blob/994168d975661dfd41822cda2513a8264eb7df51/unpack.blood) for any future extraction feature. Renaming entries during conversion would change the TorrentZip bytes. Keep trrntzip as the independent reference.
+
+The [bloodzip build](https://github.com/Podolskiro/bloodzip/blob/994168d975661dfd41822cda2513a8264eb7df51/.github/workflows/build.yml) runs the native CLI on Windows and also tests a GUI. The [Blood Windows jobs](https://github.com/anomalyco/blood/blob/d5c5bbd9c9f82a5dca902ef658e94ce9df87ea2a/.github/workflows/windows.yml) separate platform probes from compiler bootstrap and signing. bludzip uses the native installer and tests the executable against reference files. It needs neither a GUI test harness nor a compiler bootstrap.
+
 ## Speed
 
 bludzip converts a 256 MiB disc image in 6.2 s, and trrntzip with zlib 1.3.2 needs 7.4 s for the same bytes. Each time is the median of 10 runs on an Apple M2 Pro, with synthetic data. The gain depends on the data, from 1.1 times the speed for tables to 2.3 times for empty space. For a 4.2 GiB image, no winner is known yet, because the computer was busy during that measurement. Both programs use one CPU core and less than 6 MiB of memory for one file.
 
-You can repeat the measurement with `./blood run bludzip.bench.main`. It stops when the two programs do not write the same bytes. [bench/README.md](bench/README.md) explains the workloads and how to compare two versions.
+Use the manual [Benchmarks workflow](https://github.com/julian-perge/bludzip/actions/workflows/benchmarks.yml) on GitHub. It stops when the programs write different bytes. [The benchmark guide](bench/README.md) explains the suites and reports.
 
 ## What a TorrentZip file is
 
@@ -131,7 +149,7 @@ The [TorrentZip specification](https://www.romvault.com/trrntzip_explained.pdf) 
 
 bludzip is done when it writes the same bytes as trrntzip.
 
-- [x] Project setup, with CI on macOS and Linux
+- [x] Project setup, with CI on macOS, Linux and Windows
 - [x] Deflate encoder that gives the same bytes as zlib at level 9. The encoder in Blood's standard library compresses well, but its output differs from zlib's.
 - [x] Zip reader and writer that stream, for disc images larger than 4 GB
 - [x] `bludzip FILE`, which converts one zip file in place

@@ -25,6 +25,10 @@ pub shareable extern service OwnerCalls {
     fn fchown(fd: i32, user: u32, group: u32) -> i32 fails { std.os.Errno } = "fchown"
 }
 
+pub layer Owners.Unchanged: Owners {
+    fn copy(_old: std.os.Fd, _new: std.os.Fd) {}
+}
+
 pub layer Owners.InMemory: Owners {
     fn copy(_old: std.os.Fd, _new: std.os.Fd) {}
 }
