@@ -1,6 +1,6 @@
 Package {
     name: "bludzip_bbench"
-    toolchain: "0.0.29"
+    toolchain: "0.0.30"
     entry: "bludzip_bbench.main"
     deps: [Dep { name: "bbench", source: .Blood, caps: [.Clock, .Env, .Fs, .Process, .Stdio], allow_ffi: true }]
     ffi: Ffi {}

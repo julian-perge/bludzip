@@ -22,6 +22,12 @@ fi
 
 # These two commands change ~/.blood, whatever the settings below say.
 case "${1:-}" in
+  bench)
+    if [ "${GITHUB_ACTIONS:-}:${GITHUB_EVENT_NAME:-}:${RUNNER_ENVIRONMENT:-}" != true:workflow_dispatch:github-hosted ]; then
+      echo "./blood: use the manual Benchmarks workflow" >&2
+      exit 1
+    fi
+    ;;
   update | toolchain)
     echo "./blood: '$1' would change ~/.blood. Change the pin in package.blood instead." >&2
     exit 1
@@ -35,4 +41,11 @@ export BLOOD_CACHE_DIR="$root/cache"
 export BLOOD_PKG_CACHE="$root/cache/pkgs"
 export BLOOD_TOOLCHAIN=local
 unset BLOOD_OBJ_CACHE BLOOD_STD_STORE
+case "$("$bin" --version)" in
+  "blood $version "*) ;;
+  *)
+    echo "./blood: expected Blood $version at $bin" >&2
+    exit 1
+    ;;
+esac
 exec "$bin" "$@"

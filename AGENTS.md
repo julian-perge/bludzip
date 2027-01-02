@@ -3,7 +3,7 @@
 A TorrentZip tool in Blood. The goal is output that is byte-identical to [trrntzip](https://github.com/0-wiz-0/trrntzip).
 
 - Always run `./blood`, never plain `blood`. The plain command can be another version with a shared store.
-- `package.blood` pins Blood 0.0.29, and `./blood` reads the pin from there. To change it, also change `BLOOD_VERSION` and `INSTALLER_SHA256` in `.github/workflows/ci.yml`.
+- `./blood` reads the Blood 0.0.30 pin from `package.blood`. Keep `bench/bbench/package.blood` and `BLOOD_VERSION` in `.github/workflows/ci.yml` in sync. Verify `INSTALLER_SHA256` against the tagged installer. From `bench/bbench`, run `../../blood pkg update` to refresh the lock.
 - Start each source file with the two licence lines of `main.blood`. A file that ports code from trrntzip also keeps the copyright line of the TorrentZip Team, and a file that ports code from zlib or minizip keeps the notice of that file.
 - `./blood guide` explains the language, and `./blood guide std` lists the standard library.
 - `main.blood` reads the options, `batch.blood` lists the files and shares them among the workers, `zip*.blood` converts one zip file, `sevenzip*.blood` makes a zip file from one `.7z` file, `owner.blood` keeps the owner, `deflate*.blood` compresses, and `lzma*.blood` unpacks.
@@ -25,13 +25,13 @@ shellcheck blood
 After a change to `zip*.blood` or `deflate*.blood`, also compare with a trrntzip program that you built. The test converts 3,200 random archives with both programs and compares the files:
 
 ```sh
-BLUDZIP_TRRNTZIP=/path/to/trrntzip ./blood test zip_reference_tests.blood
+BLOOD_NO_VERDICT_CACHE=1 BLUDZIP_TRRNTZIP=/path/to/trrntzip ./blood test zip_reference_tests.blood
 ```
 
 After a change to `sevenzip*.blood`, `lzma*.blood`, `zip*.blood` or `deflate*.blood`, run the same comparison for `.7z` files. It needs 7zz and zip too. The test packs 640 random folders with 7zz and with zip, and compares what bludzip makes of the `.7z` file with what trrntzip makes of the zip file:
 
 ```sh
-BLUDZIP_TRRNTZIP=/path/to/trrntzip BLUDZIP_7ZZ=/path/to/7zz ./blood test sevenzip_reference_tests.blood
+BLOOD_NO_VERDICT_CACHE=1 BLUDZIP_TRRNTZIP=/path/to/trrntzip BLUDZIP_7ZZ=/path/to/7zz ./blood test sevenzip_reference_tests.blood
 ```
 
 Blood stops a test case after 30 seconds. On a busy computer, these two tests can take longer and then fail with "case timed out". Put `BLOOD_TEST_TIMEOUT_MS=400000` in front of the command then.

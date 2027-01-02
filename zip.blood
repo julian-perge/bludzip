@@ -165,8 +165,7 @@ priv fn replace(
     let temp_is_ours = true
     errdefer if temp_is_ours { discard(temp) }
     bludzip.Owners.copy(source, target)
-    // The umask can take bits away. Like trrntzip, go on when the file system cannot give them back.
-    let _ = try std.sys.set_file_mode(target, mode)
+    let _mode_copy = try std.sys.set_file_mode(target, mode)
 
     let writer = Writer.new(target)
     let bytes = 0u64
@@ -230,4 +229,4 @@ priv fn repack(
     reader.end(entry)?
 }
 
-priv fn discard(temp: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(temp) }
+priv fn discard(temp: str) needs { std.sys.Fs } { let _cleanup = try std.sys.Fs.remove(temp) }

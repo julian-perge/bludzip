@@ -14,11 +14,55 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: 0.0.29
-  # The digest of tools/install/install.sh at v0.0.29 in https://github.com/anomalyco/blood.
+  BLOOD_VERSION: 0.0.30
+  # The digest of tools/install/install.sh at v0.0.30 in https://github.com/anomalyco/blood.
   INSTALLER_SHA256: aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e
 
 jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      BLOOD_TOOLCHAIN: local
+      BLOOD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install native Blood
+        run: |
+          $script = Join-Path $env:RUNNER_TEMP install.ps1
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile $script
+          if ((Get-FileHash $script).Hash -ne '65312de2da87419dd4a60c38e50d41441c3e292e21a97235ced05e5b0eee9c50') { throw 'Installer checksum mismatch' }
+          $root = Join-Path $env:RUNNER_TEMP blood
+          & $script -Version $env:BLOOD_VERSION -InstallRoot $root -NoPathUpdate
+          Join-Path $root bin >> $env:GITHUB_PATH
+          "BLOOD_DB=$env:RUNNER_TEMP\store" >> $env:GITHUB_ENV
+      - run: blood.exe --version
+      - run: blood.exe build -o bludzip.exe
+      - name: Verify ZIP, 7z, repeat conversion and damaged input
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = New-Item -ItemType Directory "$env:RUNNER_TEMP\archives"
+          Copy-Item fixtures/small.zip, fixtures/7z/lzma2.7z, fixtures/truncated.zip $dir
+          $original = (Get-FileHash "$dir/truncated.zip").Hash
+          ./bludzip.exe -v
+          foreach ($pass in 1..2) {
+            ./bludzip.exe -j2 "$dir/small.zip" "$dir/lzma2.7z"
+            if ($LASTEXITCODE -ne 0) { throw "Conversion failed on pass $pass" }
+            if ((Get-FileHash "$dir/small.zip").Hash -ne (Get-FileHash fixtures/small.tzip).Hash) { throw 'ZIP differs' }
+            if ((Get-FileHash "$dir/lzma2.zip").Hash -ne (Get-FileHash fixtures/7z/files.tzip).Hash) { throw '7z conversion differs' }
+          }
+          ./bludzip.exe "$dir/truncated.zip"
+          if ($LASTEXITCODE -ne 1 -or (Get-FileHash "$dir/truncated.zip").Hash -ne $original) { throw 'Damaged input mishandled' }
+          exit 0
+      - run: blood.exe test deflate_tests.blood lzma_tests.blood
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: bludzip-windows-x86-64
+          path: bludzip.exe
+          if-no-files-found: error
+
   check:
     strategy:
       fail-fast: false
@@ -63,6 +107,17 @@ jobs:
       - run: ./blood test
       - run: ./blood build -o bludzip
 
+      - name: Check hosted runner environment and compile the benchmark tools without timing
+        if: runner.os == 'Linux' && !matrix.cpu
+        run: |
+          echo "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT"
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          ./blood build bludzip.bench.main -o "$RUNNER_TEMP/bench"
+          cd bench/bbench
+          ../../blood check main.blood --db "$RUNNER_TEMP/bbench-store"
+          ../../blood lint main.blood --db "$RUNNER_TEMP/bbench-store"
+          ../../blood build --db "$RUNNER_TEMP/bbench-store" -o "$RUNNER_TEMP/bbench"
+
       - name: Run the built program
         run: |
           version=$(sed -n 's/^## \([0-9.]*\) .*/\1/p' CHANGELOG.md | head -n 1)
@@ -87,10 +142,10 @@ jobs:
             "$@" & pid=$!
             until ls bludzip-*.tmp 2> /dev/null; do sleep 0.05; done
           }
-          one_cpu=
-          if [ "$RUNNER_OS" = Linux ]; then one_cpu="taskset -c 0"; fi
+          one_cpu=()
+          if [ "$RUNNER_OS" = Linux ]; then one_cpu=(taskset -c 0); fi
           for signal in TERM HUP; do
-            start $one_cpu "$program" big.zip
+            start "${one_cpu[@]}" "$program" big.zip
             kill -s "$signal" "$pid"
             status=0
             wait "$pid" || status=$?
@@ -156,28 +211,13 @@ jobs:
           ./bludzip -f "$RUNNER_TEMP/owned.zip"
           test "$(stat -c '%u %g %a' "$RUNNER_TEMP/owned.zip")" = "$(id -u) $(id -g) 660"
 
-      - name: Install 7-Zip where the runner lacks it
-        if: ${{ !matrix.cpu }}
+      - name: Compare converted archives with trrntzip fixtures
         run: |
-          if ! command -v 7zz && ! command -v 7z; then
-            if [ "$RUNNER_OS" = macOS ]; then
-              brew install sevenzip
-            else
-              sudo apt-get update
-              sudo apt-get install -y --no-install-recommends 7zip
-            fi
-          fi
-
-      # The times do not count here, because shared runners are noisy.
-      - name: Run the benchmark program on small inputs
-        if: ${{ !matrix.cpu }}
-        run: |
-          ./blood run bludzip.bench.main -- --only smoke,7z-smoke --max-load 1000
-          if ./blood run bludzip.bench.main -- --only smoke --max-load 1000 --bludzip /usr/bin/true 2> wrong.txt; then
-            echo "It accepted a program with a wrong output." >&2
-            exit 1
-          fi
-          grep 'the outputs differ' wrong.txt
+          cp fixtures/small.zip "$RUNNER_TEMP/sample.zip"
+          cp fixtures/7z/lzma2.7z "$RUNNER_TEMP/files.7z"
+          ./bludzip -j2 "$RUNNER_TEMP/sample.zip" "$RUNNER_TEMP/files.7z"
+          cmp fixtures/small.tzip "$RUNNER_TEMP/sample.zip"
+          cmp fixtures/7z/files.tzip "$RUNNER_TEMP/files.zip"
 
       - name: Run the program for older CPUs without AVX2
         if: matrix.cpu

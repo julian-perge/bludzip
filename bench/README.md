@@ -1,29 +1,16 @@
 # Benchmarks
 
-These benchmarks compare the time that bludzip and [trrntzip](https://github.com/0-wiz-0/trrntzip) take to convert the same zip file. For a [`.7z` file](#the-7z-workloads), they compare bludzip with 7-Zip and trrntzip together. They follow the benchmarks in the source of [Blood](https://github.com/anomalyco/blood/tree/v0.0.29/bench), at a smaller size.
+These benchmarks compare the time that bludzip and [trrntzip](https://github.com/0-wiz-0/trrntzip) take to convert the same zip file. For a [`.7z` file](#the-7z-workloads), they compare bludzip with 7-Zip and trrntzip together. They follow the benchmarks in the source of [Blood](https://github.com/anomalyco/blood/tree/v0.0.30/bench), at a smaller size.
 
-Run this command in the root of the repository:
+Open [Benchmarks](https://github.com/julian-perge/bludzip/actions/workflows/benchmarks.yml), choose **Run workflow**, then select the branch and suite. Only a manual dispatch on a GitHub-hosted runner runs benchmarks. Pushes and pull requests check archive contents without timing them.
 
-```sh
-./blood run bludzip.bench.main
-```
+- **smoke** checks small ZIP and 7z inputs. Use this first.
+- **default** runs the standard workloads. The 4 GiB cases exceed the disk budget on hosted runners and stay out of this suite.
+- **encoder** measures the deflate encoder in memory.
 
-It builds the programs, makes the data, checks the outputs, times the programs, prints a table and writes a JSON report. The first run needs a network connection, `git`, `cmake` and a C compiler. The `.7z` workloads also need [7-Zip](https://www.7-zip.org/), as `7zz` or `7z` in the `PATH`. Without it, the runner leaves these workloads out and says so. The default workloads take about 25 minutes on an Apple M2 Pro, and the `.7z` ones are about 10 minutes of that.
+Each job first verifies that the runner rejects a program that writes the wrong output. Jobs stop after 90 minutes. The run summary shows the end of the log. Download the artifact within 14 days for the full output and, for archive suites, the JSON report. Compare only matching input hashes and tool versions. Shared runners can vary in load between runs.
 
-Everything that it builds and makes is in one cache folder, `bludzip-bench` in the cache folder of your account. Set `BLUDZIP_BENCH_CACHE` to use another folder. The cache takes about 700 MB, and up to 500 MB more while it runs. `disc-4g` adds 2.4 GB and up to 5 GB more while it runs. `7z-4g` adds 2.1 GB and up to 14 GB more while it runs, because 7-Zip unpacks the data and then stores it in a zip. Delete the folder when you are done.
-
-## Compare two versions
-
-Save a report, change the code, and give the saved report to the next run:
-
-```sh
-./blood run bludzip.bench.main -- --out before.json
-./blood run bludzip.bench.main -- --out after.json --compare before.json
-```
-
-The second run prints the change for each program, with a p-value. It compares only workloads that have the same input in both reports. The code of trrntzip is the same in both runs. When its time changes too, the computer was not in the same state, and the runner calls the comparison inconclusive.
-
-`--only disc,text` runs some of the workloads, and `--list` shows them all. When 7-Zip is missing and `--only` names a `.7z` workload, the exit code is 1. `--help` shows the other options.
+Blood 0.0.30 reports a missing `std.os.Libc` in the [dependency's entry point](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/apps/bbench/main.blood#L112) during full-package check and lint in `bench/bbench`. That line already provides it. The local entry point calls `bbench.exec_raw` directly. Check it with `../../blood check main.blood` and `../../blood lint main.blood` from that directory using a separate `--db` path. The native build succeeds. Recheck the full package with the next compiler.
 
 ## What counts
 
@@ -101,10 +88,4 @@ trrntzip in.zip
 
 ## The encoder alone
 
-```sh
-./blood bench                  # 1 MiB of each kind of data
-./blood bench --save before    # then change the code
-./blood bench --compare before
-```
-
-These functions are in [deflate_bench.blood](deflate_bench.blood). They measure only the deflate encoder, without reading or writing files.
+The encoder suite runs [these functions](deflate_bench.blood) on 1 MiB of each kind of data without reading or writing files.
