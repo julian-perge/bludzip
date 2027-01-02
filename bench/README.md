@@ -1,6 +1,6 @@
 # Benchmarks
 
-These benchmarks compare the time that bludzip and [trrntzip](https://github.com/0-wiz-0/trrntzip) take to convert the same zip file. For a [`.7z` file](#the-7z-workloads), they compare bludzip with 7-Zip and trrntzip together. They follow the benchmarks in the source of [Blood](https://github.com/anomalyco/blood/tree/v0.0.29/bench), at a smaller size.
+These benchmarks compare the time that bludzip and [trrntzip](https://github.com/0-wiz-0/trrntzip) take to convert the same zip file. For a [`.7z` file](#the-7z-workloads), they compare bludzip with 7-Zip and trrntzip together. They follow the benchmarks in the source of [Blood](https://github.com/anomalyco/blood/tree/v0.0.30/bench), at a smaller size.
 
 Run this command in the root of the repository:
 

@@ -32,7 +32,9 @@ The Mac program is not notarised by Apple. The commands above work as they are. 
 
 ## Build it
 
-You need Clang 16 or newer, on macOS with Apple silicon or on Linux x86-64. You also need the Blood version that this project pins. When it is missing, `./blood` stops and prints the two commands that install it into `~/.local/share`. They do not change a Blood that is already installed in `~/.blood`.
+On macOS with Apple silicon, use Apple Clang 17 or newer or LLVM Clang 18 or newer. On Linux x86-64, use Clang 16 or newer.
+
+`./blood` checks the compiler version against [package.blood](package.blood). If the compiler is missing, the wrapper prints two commands to install it into `~/.local/share`. They leave any installation in `~/.blood` alone.
 
 ```sh
 git clone https://github.com/julian-perge/bludzip

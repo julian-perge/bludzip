@@ -12,7 +12,7 @@ pub shareable service Owners {
 pub layer Owners.Live: Owners needs { OwnerCalls } {
     fn copy(old: std.os.Fd, new: std.os.Fd) {
         if std.os.current_euid() != .Some(0) { return }
-        let _ = try {
+        let _owner_copy = try {
             let stat = std.sys.zero_stat()
             let _ = OwnerCalls.fstat(std.os.Fd.borrow(old).raw_fd(), mut stat)?
             OwnerCalls.fchown(std.os.Fd.borrow(new).raw_fd(), std.sys.stat_uid(stat), std.sys.stat_gid(stat))?

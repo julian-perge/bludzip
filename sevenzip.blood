@@ -215,8 +215,7 @@ priv fn make(
     let temp_is_there = true
     defer if temp_is_there { discard(temp) }
     bludzip.Owners.copy(source.file, target)
-    // The umask can take bits away. Go on when the file system cannot give them back.
-    let _ = try std.sys.set_file_mode(target, source.mode)
+    let _mode_copy = try std.sys.set_file_mode(target, source.mode)
 
     let turns = turns_of(entries)
     if needs_parking(turns) {
@@ -331,11 +330,11 @@ priv fn check_data(
 /// this for a folder, and keep the order of such changes by themselves.
 priv fn sync_folder_of(path: str) needs { std.sys.Fs } {
     let parent = std.path.parent(path) ?? ""
-    let _ = try {
+    let _folder_sync = try {
         let folder = std.sys.Fs.open(if parent.is_empty() { "." } else { parent }, .Read)?
         defer std.sys.Fs.close_quiet(move folder)
         std.sys.Fs.sync(folder, .Stable)?
     }
 }
 
-priv fn discard(temp: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(temp) }
+priv fn discard(temp: str) needs { std.sys.Fs } { let _cleanup = try std.sys.Fs.remove(temp) }

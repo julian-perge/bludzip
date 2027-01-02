@@ -35,4 +35,11 @@ export BLOOD_CACHE_DIR="$root/cache"
 export BLOOD_PKG_CACHE="$root/cache/pkgs"
 export BLOOD_TOOLCHAIN=local
 unset BLOOD_OBJ_CACHE BLOOD_STD_STORE
+case "$("$bin" --version)" in
+  "blood $version "*) ;;
+  *)
+    echo "./blood: expected Blood $version at $bin" >&2
+    exit 1
+    ;;
+esac
 exec "$bin" "$@"
