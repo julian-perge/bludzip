@@ -11,6 +11,7 @@ pub shareable service Owners {
 /// owner stays behind where the file system cannot store it.
 pub layer Owners.Live: Owners needs { OwnerCalls } {
     fn copy(old: std.os.Fd, new: std.os.Fd) {
+        if std.os.target() is .Windows { return }
         if std.os.current_euid() != .Some(0) { return }
         let _owner_copy = try {
             let stat = std.sys.zero_stat()
@@ -23,10 +24,6 @@ pub layer Owners.Live: Owners needs { OwnerCalls } {
 pub shareable extern service OwnerCalls {
     fn fstat(fd: i32, mut stat: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat"
     fn fchown(fd: i32, user: u32, group: u32) -> i32 fails { std.os.Errno } = "fchown"
-}
-
-pub layer Owners.Unchanged: Owners {
-    fn copy(_old: std.os.Fd, _new: std.os.Fd) {}
 }
 
 pub layer Owners.InMemory: Owners {

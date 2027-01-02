@@ -107,6 +107,17 @@ jobs:
       - run: ./blood test
       - run: ./blood build -o bludzip
 
+      - name: Check hosted runner environment and compile the benchmark tools without timing
+        if: runner.os == 'Linux' && !matrix.cpu
+        run: |
+          echo "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT"
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          ./blood build bludzip.bench.main -o "$RUNNER_TEMP/bench"
+          cd bench/bbench
+          ../../blood check main.blood --db "$RUNNER_TEMP/bbench-store"
+          ../../blood lint main.blood --db "$RUNNER_TEMP/bbench-store"
+          ../../blood build --db "$RUNNER_TEMP/bbench-store" -o "$RUNNER_TEMP/bbench"
+
       - name: Run the built program
         run: |
           version=$(sed -n 's/^## \([0-9.]*\) .*/\1/p' CHANGELOG.md | head -n 1)
